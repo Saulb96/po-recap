@@ -603,9 +603,12 @@
   // (accepted with replaces: the version it replaces); the same or an older version is refused. A PO without one is
   // refused when it's already in the buy, as before.
   // A distro whose PO isn't in this buy, isn't among the POs dropped and isn't in another buy is held: it waits for its
-  // PO (held: [{ file, po, distro, replaces }]). waiting: [{ po, distro }], the customer's distros already waiting; a
-  // held one goes by the same version rules against them as against a PO's own distro.
-  function checkBatch(results, here, others, hasDistro, waiting) {
+  // PO (held: [{ file, po, distro, replaces }]). waiting: [{ po, distro }], the distros already waiting where a held one
+  // would go; it goes by the same version rules against them as against a PO's own distro.
+  // aheadIn: [{ po, v, id, name }], distros waiting for their PO in other buys (a buy made of distros before its POs
+  // came). Such a PO goes into that buy (routed: the PO with to and toName), and so does a newer distro for it
+  // (routedDistros: [{ file, po, distro, to, toName }]).
+  function checkBatch(results, here, others, hasDistro, waiting, aheadIn) {
     const refused = [], notes = [], groups = new Map();
     const inBuy = new Map((here || []).map(h => typeof h === 'string' ? [h, 0] : [h.po, h.version || 0]));
     for (const r of results) {
@@ -615,7 +618,7 @@
       if (!list.length) { refused.push({ file: r.file, po: '', why: 'No PO was found in this file.' }); continue; }
       for (const p of list) { const g = groups.get(p.po) || []; g.push({ file: r.file, po: p }); groups.set(p.po, g); }
     }
-    const accepted = [];
+    const accepted = [], routed = [];
     const pv = x => x.po.version || 0;
     for (const [no, g] of groups) {
       g.sort((a, b) => pv(b) - pv(a));
@@ -639,9 +642,13 @@
       }
       const other = (others || []).find(b => (b.pos || []).includes(no));
       if (other) { refused.push({ file: r.file, po: no, why: `PO ${no} is already in “${other.name}”.` + (topV ? ' Add this version to that buy to bring it up to date there.' : '') }); continue; }
+      // its distro came first and waits in another buy: the PO goes into that buy
+      const ah = (aheadIn || []).find(x => x.po === no);
+      if (ah) { routed.push(Object.assign({ file: r.file }, r.po, { to: ah.id, toName: ah.name })); continue; }
       accepted.push(Object.assign({ file: r.file }, r.po));
     }
     accepted.sort((a, b) => byNo(a.po, b.po));
+    routed.sort((a, b) => byNo(a.po, b.po));
 
     // distribution instructions: each attaches to its PO, already in this buy or among the POs being saved with it. Of
     // several versions the newest is used; a distro the PO already has is replaced only by a newer version.
@@ -649,7 +656,7 @@
     const dgroups = new Map();
     for (const r of results) if (r.distro) { const g = dgroups.get(r.distro.po) || []; g.push(r); dgroups.set(r.distro.po, g); }
     const vOf = d => d.version || 0, vName = d => vOf(d) ? 'version ' + vOf(d) : 'unnumbered';
-    const distros = [], held = [];
+    const distros = [], held = [], routedDistros = [];
     for (const [no, g] of dgroups) {
       g.sort((a, b) => vOf(b.distro) - vOf(a.distro));
       const topV = vOf(g[0].distro), tops = g.filter(r => vOf(r.distro) === topV), older = g.filter(r => vOf(r.distro) < topV);
@@ -667,6 +674,15 @@
         const other = (others || []).find(b => (b.pos || []).includes(no));
         if (other) {
           refused.push({ file: top.file, po: no, why: `This is the distro for PO ${no}, which isn't ${(here || []).length ? 'in this buy' : 'among the POs dropped'}. PO ${no} is in “${other.name}”: add the distro there.` });
+          continue;
+        }
+        // a distro is waiting for this PO in another buy already: a newer one goes there too (with its PO, if it came)
+        const ah = (aheadIn || []).find(x => x.po === no);
+        if (ah) {
+          const tv = vOf(top.distro);
+          if (tv > (ah.v || 0)) routedDistros.push({ file: top.file, po: no, distro: top.distro, to: ah.id, toName: ah.name });
+          else if (tv === (ah.v || 0)) notes.push(`The distro for PO ${no} is already waiting for it in “${ah.name}”.`);
+          else refused.push({ file: top.file, po: no, why: `Version ${ah.v} of PO ${no}'s distro is waiting for it in “${ah.name}”; this is ${vName(top.distro)}.` });
           continue;
         }
         // its PO hasn't come yet: it waits for it, unless a newer or different one is waiting already
@@ -705,8 +721,9 @@
     }
     distros.sort((a, b) => byNo(a.po, b.po));
     held.sort((a, b) => byNo(a.po, b.po));
+    routedDistros.sort((a, b) => byNo(a.po, b.po));
     refused.sort((a, b) => byNo(a.po, b.po) || String(a.file).localeCompare(String(b.file)));
-    return { accepted, refused, notes, distros, held };
+    return { accepted, refused, notes, distros, held, routed, routedDistros };
   }
   // what a distro's lines say, for telling two copies apart: every line's style, pack, total and DC units (a DC with 0
   // is the same as a blank one)
@@ -1044,6 +1061,38 @@
     };
   }
 
+  // A buy's distros that came before their POs (buy.ahead: [{ po, distro }]), as a grid: their POs by ship window (the
+  // distro's dates; an Excel distro has none), each style's units for each, and each style's units by DC for the hover.
+  function aheadGrid(buy) {
+    const list = (buy.ahead || []).slice().sort((a, b) => (a.distro.startShip || '9').localeCompare(b.distro.startShip || '9') ||
+      (a.distro.cancel || '').localeCompare(b.distro.cancel || '') || byNo(a.po, b.po));
+    const windows = [];
+    for (const a of list) {
+      const d = a.distro, key = (d.startShip || '') + '|' + (d.cancel || '');
+      let w = windows[windows.length - 1];
+      if (!w || w.key !== key) windows.push(w = { key, label: d.startShip ? md(d.startShip) + '–' + md(d.cancel) : 'no dates', cols: [] });
+      w.cols.push(a);
+    }
+    windows.forEach((w, i) => { w.tone = i % TONES.length; });
+    const rows = new Map(), totals = {};
+    for (const a of list) {
+      totals[a.po] = 0;
+      for (const l of a.distro.lines) {
+        const r = rows.get(l.style) || { style: l.style, desc: l.desc, packs: [], cells: {}, dcs: {}, total: 0 };
+        if (!r.packs.includes(l.pack)) r.packs.push(l.pack);
+        r.cells[a.po] = (r.cells[a.po] || 0) + l.total;
+        const by = r.dcs[a.po] || (r.dcs[a.po] = {});
+        for (const [dc, u] of Object.entries(l.units)) by[dc] = (by[dc] || 0) + u;
+        r.total += l.total; totals[a.po] += l.total;
+        rows.set(l.style, r);
+      }
+    }
+    // the hover: a style's units by DC on one PO's distro, with each DC's code
+    const dcTip = (a, r) => Object.entries(r.dcs[a.po] || {}).sort((x, y) => byNo(x[0], y[0]))
+      .map(([dc, u]) => { const x = a.distro.dcs.find(y => y.dc === dc); return (x && x.code ? x.code + ' ' : '') + dc + ': ' + fmt(u); }).join(' · ');
+    return { windows, cols: list, rows: [...rows.values()].sort((a, b) => byNo(a.style, b.style)), totals, total: list.reduce((t, a) => t + totals[a.po], 0), dcTip };
+  }
+
   /* ============================== the Excel sheet ============================== */
   // The recap as a SheetJS worksheet object, styled for xlsx-js-style (the page writes it; node tests read it as is).
   // Check first, Notes last, dates m/d/yyyy: a summary on top, then the recap with ship window / banner / PO # headings,
@@ -1140,6 +1189,7 @@
       const last = k => k === 'No ticketing' ? 1 : k === 'not read' ? 2 : 0;   // what's asked for first
       facts.push(['Ticketing', [...by].sort((x, y) => last(x[0]) - last(y[0])).map(([k, list]) => k + ': ' + list.sort(byNo).join(', ')).join('; ')]);
     }
+    if ((buy.ahead || []).length) facts.push(['Distros waiting for their PO', buy.ahead.map(a => a.po).sort(byNo).join(', ') + ' (see the Distro sheet)']);
     if (opts.packNote) facts.push([L.packs, opts.packNote, opts.packChecked ? ST.value : ST.flagged]);
     let r = 2;
     for (const [k, v, s] of facts) { put(r, C.style, k, ST.label); put(r, C.desc, v, s || ST.value); r++; }
@@ -1224,11 +1274,11 @@
   // match the PO (or Master Sheet Live, or whole cartons) red and saying why; then the POs still without one. Null when
   // no PO in the buy has a distro.
   function distroSheet(buy, master) {
-    const R = recap(buy), withD = R.pos.filter(p => p.distro);
-    if (!withD.length) return null;
+    const R = recap(buy), withD = R.pos.filter(p => p.distro), ahead = aheadGrid(buy).cols;
+    if (!withD.length && !ahead.length) return null;
     const ST = JSON.parse(JSON.stringify(STYLES));
     const { put, merge, finish } = sheetWriter();
-    const width = Math.max(...withD.map(p => p.distro.dcs.length));
+    const width = Math.max(1, ...withD.map(p => p.distro.dcs.length), ...ahead.map(a => a.distro.dcs.length));
     const C = { check: 0, style: 1, desc: 2, pack: 3, po: 4, total: 5, dc0: 6 };
     C.notes = C.dc0 + width;
     put(0, C.style, buy.name + ' · Distro', ST.title);
@@ -1237,6 +1287,7 @@
     const missing = R.pos.filter(p => !p.distro).map(p => p.po);
     put(2, C.style, 'Distros in', ST.label); put(2, C.desc, withD.length + ' of ' + R.pos.length + ' POs', ST.value);
     put(3, C.style, 'No distro yet', ST.label); put(3, C.desc, missing.length ? missing.join(', ') : 'none', missing.length ? ST.flagged : ST.value);
+    put(4, C.style, 'Waiting for their PO', ST.label); put(4, C.desc, ahead.length ? ahead.map(a => a.po).join(', ') : 'none', ST.value);
     let r = 6;
     for (const p of withD) {
       const d = p.distro, issues = distroIssues(p);
@@ -1283,6 +1334,29 @@
       d.dcs.forEach((x, i) => put(r, C.dc0 + i, sums.dc[x.dc] || 0, ST.totalUnits));
       r += 3;
     }
+    // distros whose PO isn't in yet: what they send, by DC, with nothing to check them against
+    for (const a of ahead) {
+      const d = a.distro;
+      put(r, C.style, `PO ${a.po} · not in yet${d.banner ? ' · ' + d.banner : ''}${d.startShip ? ' · ship ' + md(d.startShip) + '–' + md(d.cancel) : ''} · distro${d.version ? ' v' + d.version : ''}${d.versionDate ? ', ' + mdy(d.versionDate) : ''}`, ST.section); r++;
+      const heads = [[C.check, 'Check'], [C.style, 'Style'], [C.desc, 'Description'], [C.pack, 'Pack'], [C.po, 'PO units'], [C.total, 'Distro units']]
+        .concat(d.dcs.map((x, i) => [C.dc0 + i, (x.code ? x.code + ' ' : '') + x.dc])).concat([[C.notes, 'Notes']]);
+      for (let c = C.check; c <= C.notes; c++) put(r, c, '', ST.head);
+      for (const [c, t] of heads) put(r, c, t, ST.head);
+      r++;
+      const sums = { total: 0, dc: {} };
+      for (const l of d.lines) {
+        put(r, C.check, '☐', ST.check); put(r, C.style, l.style, ST.text); put(r, C.desc, l.desc, ST.wrap); put(r, C.pack, l.pack, ST.units);
+        put(r, C.po, 'not in yet', ST.wrap); put(r, C.total, l.total, ST.units);
+        d.dcs.forEach((x, i) => { const u = l.units[x.dc]; put(r, C.dc0 + i, u === undefined ? '' : u, ST.units); if (u) sums.dc[x.dc] = (sums.dc[x.dc] || 0) + u; });
+        put(r, C.notes, '', ST.wrap);
+        sums.total += l.total;
+        r++;
+      }
+      for (let c = C.check; c <= C.notes; c++) put(r, c, '', ST.totalLabel);
+      put(r, C.style, 'Total', ST.totalLabel); put(r, C.total, sums.total, ST.totalUnits);
+      d.dcs.forEach((x, i) => put(r, C.dc0 + i, sums.dc[x.dc] || 0, ST.totalUnits));
+      r += 3;
+    }
     return finish([{ wch: 7 }, { wch: 13 }, { wch: 30 }, { wch: 9 }, { wch: 10 }, { wch: 13 }, ...Array.from({ length: width }, () => ({ wch: 10 })), { wch: 30 }]);
   }
 
@@ -1297,7 +1371,7 @@
   }
 
   return { CUSTOMERS, TONES, COPY_V, customer, labelOf, ticketText, read, readSheet, readMarmaxx, readMarmaxxDistro, readDistroSheet, readBurlington, posOf, isDistroPages, rows, checkBatch,
-           flags, distroIssues, sameDistro, richer, parseMaster, masterPack, masterSays, compactMaster, expandMaster, packIssues, packCell, excelDate, fobLabel, fobIsLA, distroSig, dmy,
+           flags, distroIssues, sameDistro, richer, aheadGrid, parseMaster, masterPack, masterSays, compactMaster, expandMaster, packIssues, packCell, excelDate, fobLabel, fobIsLA, distroSig, dmy,
            recap, cellText, cellTip, variantsTip, worksheet, distroSheet, sheetName, defaultName,
            int, num, iso, md, mdy, fmt, money, words, colName };
 });

@@ -112,7 +112,7 @@ table.t{border-collapse:collapse;width:100%;font-size:12.5px;font-variant-numeri
 .head .name{flex:1 1 380px}
 .head .name input{font-size:20px;font-weight:700;padding:6px 10px}
 .meta{padding:0 16px 14px;font-size:12.5px;color:var(--muted)}
-.kpis{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:14px}
+.kpis{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:14px}
 .kpi .v.bad{color:var(--bad)} .kpi .v.warn{color:var(--warn)}
 .kpi{padding:13px 16px;display:flex;flex-direction:column;gap:3px;min-width:0}
 .kpi .v{font-size:23px;font-weight:700;font-variant-numeric:tabular-nums;letter-spacing:-.01em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -153,6 +153,9 @@ table.g{border-collapse:separate;border-spacing:0;font-size:12.5px;font-variant-
 .g .wst{border-left:2px solid rgba(95,108,125,.34)}
 .g .c-cost{box-shadow:none}
 .g .c-pack{left:458px;min-width:70px;max-width:70px;box-shadow:inset -2px 0 0 var(--grid)}
+.g.ah .c-pack{left:358px}
+.g.ah thead tr.h1 a{font-weight:700;text-decoration:none;color:var(--ink)}
+.g.ah thead tr.h1 .icon{margin-left:4px}
 .g thead tr.h2 th label{display:inline-flex;align-items:center;gap:5px;cursor:pointer}
 .g thead tr.h2 input[type=checkbox]{width:13px;height:13px}
 .g .dd{display:inline-block;width:7px;height:7px;border-radius:50%;margin-left:4px;vertical-align:1px;background:#c6ced9}
@@ -234,8 +237,8 @@ details.dist .tw{padding:0 16px 12px}
 <script src="https://alcdn.msauth.net/browser/2.38.0/js/msal-browser.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/xlsx-js-style@1.2.0/dist/xlsx.bundle.js"></script>
-<script src="recap.js?v=20261117a"></script>
-<script src="mail.js?v=20261117a"></script>
+<script src="recap.js?v=20261130a"></script>
+<script src="mail.js?v=20261130a"></script>
 <script>
 "use strict";
 /* ============================== CONFIG ============================== */
@@ -416,7 +419,8 @@ async function downloadBytes(pathOrItem){
 /* Move a file into another folder of the same library, keeping its name */
 async function moveItem(path, toDir){
   await ensurePath(toDir);
-  return gf(itemUrl(path), { method:"PATCH", body:JSON.stringify({ parentReference:{ path:"/drives/" + S.driveId + "/root:/" + toDir } }) });
+  const dir = await gf(itemUrl(toDir) + "?$select=id");
+  return gf(itemUrl(path), { method:"PATCH", body:JSON.stringify({ parentReference:{ id:dir.id } }) });
 }
 /* Master Sheet Live, read only, through its sharing link (the PO Book's): each style's rows with their case pack */
 async function readMaster(){
@@ -449,7 +453,8 @@ const normIndex = d => ({ v:1, buys:(d && Array.isArray(d.buys)) ? d.buys : [] }
 function entryOf(b){
   const rc = R.recap(b);
   return { id:b.id, name:b.name, customer:b.customer, created:b.created, by:b.by, updated:b.updated,
-           pos:b.pos.map(p => p.po), units:rc.total.units, cost:rc.total.ext, flags:R.flags(b.customer, b.pos).length };
+           pos:b.pos.map(p => p.po), units:rc.total.units, cost:rc.total.ext, flags:R.flags(b.customer, b.pos).length,
+           ahead:(b.ahead || []).map(a => ({ po:a.po, v:a.distro.version || 0 })) };
 }
 async function loadIndex(){
   const got = await readJson(PATHS.index);
@@ -731,7 +736,25 @@ async function recheck(job){
   const others = S.index.buys.filter(b => !(cur && b.id === cur.id));
   const has = {};
   if (cur) for (const p of cur.pos) if (p.distro) has[p.po] = p.distro;
-  job.chk = R.checkBatch(job.results, here, others, has, waitingFor(job.key));
+  if (cur) for (const a of cur.ahead || []) if (!has[a.po]) has[a.po] = a.distro;   // its PO comes now: it's the PO's distro to beat
+  // distros waiting for their PO in this customer's other buys: such a PO goes into that buy
+  const aheadIn = S.index.buys.filter(b => b.customer === job.key && !(cur && b.id === cur.id))
+    .flatMap(b => (b.ahead || []).map(a => ({ po:a.po, v:a.v || 0, id:b.id, name:b.name })));
+  job.ctx = { here, others, has, aheadIn, own:cur ? (cur.ahead || []).map(a => ({ po:a.po, distro:a.distro })) : [] };
+  runCheck(job);
+}
+/* The check on what was read. Distros dropped without their PO go into the buy (the one being added to, or the new one
+   being made) to wait for their POs; one on its own in a new buy goes on the waiting list instead, unless someone
+   picks the other way. Their version rules are against what's waiting where they go. */
+function runCheck(job){
+  const c = job.ctx;
+  const check = mode => R.checkBatch(job.results, c.here, c.others, c.has, job.kind === "add" ? c.own : mode === "wait" ? waitingFor(job.key) : [], c.aheadIn);
+  if (job.kind === "add") job.holdMode = "buy";
+  else if (!job.holdUser){
+    const ch = check("buy");
+    job.holdMode = ch.held.length === 1 && !ch.accepted.length && !ch.distros.length && !ch.routed.length && !ch.routedDistros.length ? "wait" : "buy";
+  }
+  job.chk = check(job.holdMode);
   // what wasn't read, said once each
   if (job.skipped.length) job.chk.notes.push(job.skipped.length + " file" + (job.skipped.length > 1 ? "s" : "") + " skipped: not a PDF, an email or an Excel distro (" +
     job.skipped.slice(0, 6).join(", ") + (job.skipped.length > 6 ? " and " + (job.skipped.length - 6) + " more" : "") + ").");
@@ -739,7 +762,81 @@ async function recheck(job){
 }
 function endJob(){ S.job = null; renderJob(); syncDrop(); }
 
-const jobCount = job => job.chk ? job.chk.accepted.length + job.chk.distros.length + (job.chk.held || []).length : 0;
+const jobCount = job => { const c = job.chk; return c ? c.accepted.length + c.distros.length + (c.held || []).length + (c.routed || []).length + (c.routedDistros || []).length : 0; };
+/* The changes a save makes on a buy's newest copy d (made again on a 412, so everything it gives is new each time):
+   new POs (a newer version takes its PO's place, keeping its distro); distros onto their POs, or, for a PO not in
+   yet, in place of an older one waiting for it; distros that come before their POs into d.ahead; and a PO with a
+   distro waiting in d.ahead takes it (the newer of it and one dropped with the PO). Gives what didn't go in, the
+   versions swapped, the POs that took a waiting distro, and the files the buy may no longer point to. */
+function mergeInto(d, id, add, replacing){
+  const v = x => (x && x.version) || 0, now = new Date().toISOString();
+  const r = { lostPo:[], swapped:[], lostD:[], took:[], files:[] };
+  d.ahead = d.ahead || [];
+  for (const p of add.pos || []){
+    const i = d.pos.findIndex(x => x.po === p.po);
+    if (i < 0){ if (replacing && replacing.has(p.po)) r.lostPo.push(p); else d.pos.push(Object.assign({}, p)); continue; }
+    const cur = d.pos[i];
+    if (v(p) <= v(cur)){ r.lostPo.push(p); continue; }
+    d.pos[i] = Object.assign({}, p, cur.distro ? { distro:cur.distro } : {}, { revised:{ from:v(cur), at:now, by:me() } });
+    r.swapped.push({ po:p.po, from:v(cur), to:v(p) });
+    r.files.push(pdfPath(id, cur));
+  }
+  // a distro onto its PO; its PO not in yet, in place of an older one waiting for it, or (ahead) waiting for it
+  const place = (x, ahead) => {
+    const p = d.pos.find(y => y.po === x.po);
+    if (p){
+      if (p.distro && v(p.distro) > v(x.distro)){ r.lostD.push(Object.assign({ why:"older" }, x)); return; }
+      if (p.distro) r.files.push(distroPath(id, p));
+      p.distro = x.distro;
+      return;
+    }
+    const a = d.ahead.find(y => y.po === x.po);
+    if (a){
+      if (v(a.distro) > v(x.distro) || (v(a.distro) === v(x.distro) && !R.richer(x.distro, a.distro))){ r.lostD.push(Object.assign({ why:"older" }, x)); return; }
+      r.files.push(distroPath(id, a)); a.distro = x.distro;
+      return;
+    }
+    if (ahead) d.ahead.push({ po:x.po, distro:x.distro }); else r.lostD.push(Object.assign({ why:"gone" }, x));
+  };
+  for (const x of add.distros || []) place(x, false);
+  for (const x of add.ahead || []) place(x, true);
+  for (const p of d.pos){
+    const i = d.ahead.findIndex(a => a.po === p.po);
+    if (i < 0) continue;
+    const a = d.ahead.splice(i, 1)[0];
+    if (!p.distro || v(a.distro) > v(p.distro)){ if (p.distro) r.files.push(distroPath(id, p)); p.distro = a.distro; r.took.push(p.po); }
+    else r.files.push(distroPath(id, a));
+  }
+  return r;
+}
+/* After a buy is saved: the files it no longer points to go (an older version's PDF or distro, uploads of this save
+   that found no place in it), and what the save did and didn't do there is said */
+async function settle(buy, id, res, job, miss, info, routedTo){
+  const refd = new Set(buy.pos.flatMap(p => [pdfPath(id, p)].concat(p.distro ? [distroPath(id, p)] : [])).concat((buy.ahead || []).map(a => distroPath(id, a))));
+  const dir = PATHS.dir(id) + "/";
+  for (const path of new Set(res.files.concat((job.uploaded || []).filter(p => p.indexOf(dir) === 0))))
+    if (!refd.has(path)) await delItem(path).catch(e => console.error(e));
+  const them = n => n > 1 ? "them" : "it";
+  info.push(...res.swapped.map(x => "PO " + x.po + " is now version " + x.to + " (was " + (x.from ? "version " + x.from : "unnumbered") + ")"));
+  if (res.took.length && !routedTo) info.push("PO " + res.took.join(", ") + " took the distro" + (res.took.length > 1 ? "s that were" : " that was") + " waiting for " + them(res.took.length) + " in “" + buy.name + "”");
+  if (res.lostPo.length) miss.push("not PO " + res.lostPo.map(p => p.po).join(", ") + " in “" + buy.name + "”: someone else saved " + them(res.lostPo.length) + " there, or took " + them(res.lostPo.length) + " out, meanwhile");
+  const older = res.lostD.filter(x => x.why === "older"), gone = res.lostD.filter(x => x.why === "gone");
+  if (older.length) miss.push("not the distro for " + older.map(x => x.po).join(", ") + " in “" + buy.name + "”: it has that version or a newer one already");
+  if (gone.length) miss.push("not the distro for " + gone.map(x => x.po).join(", ") + " in “" + buy.name + "”: someone else took " + them(gone.length) + " out of it meanwhile");
+}
+/* A cancelled save's files go: a new buy's folder whole, and anything else it uploaded that no buy points to (none is
+   in a buy or on the waiting list yet, though someone else's save of the same file a moment ago may be) */
+async function dropUploads(job){
+  const ups = job.uploaded || [], newDir = job.kind === "new" && job.newId ? PATHS.dir(job.newId) + "/" : null;
+  if (newDir) await delItem(PATHS.dir(job.newId));
+  const refd = new Set();
+  for (const bid of new Set(ups.map(p => (/\/Buys\/([^/]+)\/[^/]+$/.exec(p) || [])[1]).filter(Boolean))){
+    if (newDir && PATHS.dir(bid) + "/" === newDir) continue;
+    const got = await readJson(PATHS.buy(bid));
+    if (got) for (const x of got.data.pos.concat(got.data.ahead || [])){ if (x.lines) refd.add(pdfPath(bid, x)); if (x.distro) refd.add(distroPath(bid, x)); }
+  }
+  for (const path of ups) if (!(newDir && path.indexOf(newDir) === 0) && !refd.has(path)) await delItem(path);
+}
 async function saveJob(){
   const job = S.job;
   if (!job || job.phase !== "check" || !jobCount(job)) return;
@@ -749,8 +846,9 @@ async function saveJob(){
   }
   if (S.task){ job.failed = "Wait for “" + S.task.what + "” to finish, then save."; renderJob(); return; }
   job.phase = "saving"; job.at = 0; job.failed = null; job.uploaded = []; renderJob();
-  const sig = c => c.accepted.map(p => p.po + ":" + (p.version || 0) + ":" + (p.replaces == null ? "" : p.replaces)).join() + "|" + c.distros.map(d => d.po + ":" + (d.distro.version || 0)).join() +
-    "|" + (c.held || []).map(d => d.po + ":" + (d.distro.version || 0)).join();
+  const sig = c => [c.accepted.map(p => p.po + ":" + (p.version || 0) + ":" + (p.replaces == null ? "" : p.replaces)).join(), c.distros.map(d => d.po + ":" + (d.distro.version || 0)).join(),
+    (c.held || []).map(d => d.po + ":" + (d.distro.version || 0)).join(), (c.routed || []).map(p => p.po + ">" + p.to).join(),
+    (c.routedDistros || []).map(d => d.po + ">" + d.to + ":" + (d.distro.version || 0)).join(), job.holdMode].join("|");
   const before = sig(job.chk);
   try {
     await recheck(job);
@@ -758,86 +856,78 @@ async function saveJob(){
       job.phase = "check"; job.failed = "The buys list changed while you were looking: the checks have been run again. Look them over, then save.";
       renderJob(); return;
     }
-    // only distros waiting for their POs: no buy is made or changed
-    const onlyHeld = !job.chk.accepted.length && !job.chk.distros.length;
-    const id = onlyHeld ? null : job.kind === "new" ? newId() : S.buy.id;
+    const chk = job.chk, intoBuy = job.holdMode === "buy";
+    const ahead = intoBuy ? chk.held : [], wait = intoBuy ? [] : chk.held;
+    // this job's own buy (the new one, or the one it adds to): none when its files all go to other buys or wait
+    const id = chk.accepted.length || chk.distros.length || ahead.length ? (job.kind === "new" ? newId() : S.buy.id) : null;
     job.buyId = id;
-    if (id) await ensurePath(PATHS.dir(id));
-    if (job.chk.held.length) await ensurePath(PATHS.waitDir(job.key));
     const up = async (path, blob, type) => { if (job.cancelled) throw CANCELLED; job.at++; renderJob(); const it = await uploadPdf(path, blob, type); job.uploaded.push(path); return it; };
-    // one copy of the file for each PO it covers (a Burlington release can cover several), so moving or removing one
-    // PO never touches another's
-    const saved = [], replacing = new Set(job.chk.accepted.filter(p => p.replaces != null).map(p => p.po));
-    for (const p of job.chk.accepted){
-      const path = pdfPath(id, p), it = await up(path, job.files.get(p.file), "application/pdf");
-      const rec = Object.assign({}, p, { file:{ name:p.file, path, webUrl:it && it.webUrl } });
-      delete rec.replaces;
-      saved.push(rec);
-    }
-    const distros = [];
-    for (const d of job.chk.distros){
-      const ext = extOf(d.file) || "pdf";
-      await up(PATHS.distro(id, d.po, d.distro.version, ext), job.files.get(d.file), mimeOf(ext));
-      distros.push(Object.assign({}, d.distro, { file:{ name:d.file, ext }, added:new Date().toISOString(), addedBy:me() }));
-    }
-    // distros whose PO hasn't come: into the waiting folder now, onto the waiting list once nothing can be cancelled
+    // each PO's PDF in the buy it goes to (one copy for each PO a file covers, so moving or removing one PO never
+    // touches another's), and each distro beside it
+    const recs = async (list, bid) => {
+      const out = [];
+      for (const p of list){
+        const path = pdfPath(bid, p), it = await up(path, job.files.get(p.file), "application/pdf");
+        const rec = Object.assign({}, p, { file:{ name:p.file, path, webUrl:it && it.webUrl } });
+        delete rec.replaces; delete rec.to; delete rec.toName;
+        out.push(rec);
+      }
+      return out;
+    };
+    const dists = async (list, bid) => {
+      const out = [];
+      for (const d of list){
+        const ext = extOf(d.file) || "pdf";
+        await up(PATHS.distro(bid, d.po, d.distro.version, ext), job.files.get(d.file), mimeOf(ext));
+        out.push({ po:d.po, distro:Object.assign({}, d.distro, { file:{ name:d.file, ext }, added:new Date().toISOString(), addedBy:me() }) });
+      }
+      return out;
+    };
+    let mine = null;
+    if (id){ await ensurePath(PATHS.dir(id)); mine = { pos:await recs(chk.accepted, id), distros:await dists(chk.distros, id), ahead:await dists(ahead, id) }; }
+    // POs whose distros came first, and newer distros for them, go into the buy those distros wait in
+    const targets = new Map(), target = x => targets.get(x.to) || targets.set(x.to, { name:x.toName, pos:[], distros:[] }).get(x.to);
+    for (const p of chk.routed || []) target(p).pos.push(p);
+    for (const d of chk.routedDistros || []) target(d).distros.push(d);
+    for (const [tid, t] of targets){ await ensurePath(PATHS.dir(tid)); t.recs = await recs(t.pos, tid); t.dists = await dists(t.distros, tid); }
+    // distros to keep on the waiting list: into its folder now, onto the list once nothing can be cancelled
+    if (wait.length) await ensurePath(PATHS.waitDir(job.key));
     const holding = [];
-    for (const d of job.chk.held){
+    for (const d of wait){
       const ext = extOf(d.file) || "pdf", path = PATHS.waitFile(job.key, d.po, d.distro.version, ext);
       await up(path, job.files.get(d.file), mimeOf(ext));
       holding.push({ customer:job.key, po:d.po, distro:d.distro, file:{ name:d.file, ext, path }, added:new Date().toISOString(), addedBy:me() });
     }
     if (job.cancelled) throw CANCELLED;
-    // a distro goes on its PO (the check above decided it may), unless the buy as saved now no longer has that PO or
-    // has a newer distro for it (someone else's save meanwhile): those are said, and their uploaded files removed
-    const attach = pos => {
-      const replaced = [], lost = [];
-      for (const d of distros){
-        const p = pos.find(x => x.po === d.po);
-        if (!p || (p.distro && (p.distro.version || 0) > (d.version || 0))){ lost.push(d); continue; }
-        if (p.distro) replaced.push(PATHS.distro(id, p.po, p.distro.version, p.distro.file && p.distro.file.ext));
-        p.distro = d;
+    // nothing can be cancelled from here
+    const miss = [], info = [], saved = [];   // saved: [the buy as saved, its id, the POs this save put in it]
+    let buy = null;
+    if (id){
+      const replacing = new Set(chk.accepted.filter(p => p.replaces != null).map(p => p.po));
+      let res;
+      if (job.kind === "new"){
+        const now = new Date().toISOString();
+        buy = { v:1, id, name:job.name, customer:job.key, created:now, by:me(), updated:now, updatedBy:me(), pos:[], ahead:[], notes:{} };
+        res = mergeInto(buy, id, mine, replacing);
+        await writeJson(PATHS.buy(id), buy, null);
+      } else buy = await mutateBuy(id, d => { res = mergeInto(d, id, mine, replacing); });
+      await settle(buy, id, res, job, miss, info);
+      saved.push([buy, id, mine.pos.map(p => p.po).filter(po => !res.lostPo.some(x => x.po === po))]);
+    }
+    for (const [tid, t] of targets){
+      try {
+        let res;
+        const tb = await mutateBuy(tid, d => { res = mergeInto(d, tid, { pos:t.recs, distros:t.dists }, null); });
+        await settle(tb, tid, res, job, miss, info, true);
+        const went = t.recs.map(p => p.po).filter(po => !res.lostPo.some(x => x.po === po));
+        if (went.length) info.push("PO " + went.join(", ") + " went into “" + tb.name + "”, where " + (went.length > 1 ? "their distros were" : "its distro was") + " waiting");
+        saved.push([tb, tid, went]);
+      } catch(e){
+        miss.push("not PO " + [...new Set(t.pos.concat(t.distros).map(x => x.po))].join(", ") + " in “" + t.name + "” (" + errMsg(e) + ")");
+        for (const path of job.uploaded) if (path.indexOf(PATHS.dir(tid) + "/") === 0) await delItem(path).catch(x => console.error(x));
       }
-      return { replaced, lost };
-    };
-    let buy = null, out = { replaced:[], lost:[] }, swapped = [], lostPo = [];
-    if (onlyHeld){}
-    else if (job.kind === "new"){
-      const now = new Date().toISOString();
-      out = attach(saved);
-      buy = { v:1, id, name:job.name, customer:job.key, created:now, by:me(), updated:now, updatedBy:me(), pos:saved, notes:{} };
-      await writeJson(PATHS.buy(id), buy, null);
-    } else {
-      // on the buy as SharePoint has it now: a newer version takes its PO's place (keeping its distro; the notes on its
-      // styles are the buy's and stay); a PO someone else added meanwhile, or a newer version whose PO has left the buy
-      // since, isn't saved, and is said
-      buy = await mutateBuy(id, d => {
-        swapped = []; lostPo = [];
-        for (const p of saved){
-          const i = d.pos.findIndex(x => x.po === p.po);
-          if (i < 0){ if (replacing.has(p.po)) lostPo.push(p); else d.pos.push(p); continue; }
-          const cur = d.pos[i];
-          if ((p.version || 0) <= (cur.version || 0)){ lostPo.push(p); continue; }
-          d.pos[i] = Object.assign({}, p, cur.distro ? { distro:cur.distro } : {}, { revised:{ from:cur.version || 0, at:new Date().toISOString(), by:me() } });
-          swapped.push({ po:p.po, from:cur.version || 0, to:p.version, path:pdfPath(id, cur) });
-        }
-        out = attach(d.pos);
-      });
     }
-    // files the saved buy no longer points to: an older version's PDF, an older distro, uploads that found no place
-    if (buy){
-      const refd = new Set(buy.pos.flatMap(p => [pdfPath(id, p)].concat(p.distro ? [distroPath(id, p)] : [])));
-      const drop = path => refd.has(path) ? null : delItem(path).catch(e => console.error(e));
-      for (const x of swapped) await drop(x.path);
-      for (const p of lostPo) await drop(pdfPath(id, p));
-      for (const path of out.replaced) if (!job.uploaded.includes(path)) await drop(path);
-      for (const d of out.lost) await drop(PATHS.distro(id, d.po, d.version, d.file.ext));
-    }
-    S.job = null;
-    const miss = [], info = swapped.map(x => "PO " + x.po + " is now version " + x.to + " (was " + (x.from ? "version " + x.from : "unnumbered") + ")");
-    if (lostPo.length) miss.push("not PO " + lostPo.map(p => p.po).join(", ") + ": someone else saved " + (lostPo.length > 1 ? "them" : "it") + " in this buy, or took " + (lostPo.length > 1 ? "them" : "it") + " out of it, meanwhile");
-    if (out.lost.length) miss.push("not the distro for " + out.lost.map(d => d.po).join(", ") + ": someone else removed the PO or saved a newer distro meanwhile");
-    // the held distros onto the waiting list; one whose PO someone kept a newer distro waiting for meanwhile isn't
+    // the distros kept for the waiting list onto it; one whose PO someone made a newer distro wait for meanwhile isn't
     if (holding.length){
       try {
         let old = [], late = [];
@@ -860,36 +950,32 @@ async function saveJob(){
         if (late.length) miss.push("not the distro for " + late.map(k => k.po).join(", ") + ": a newer one was made to wait meanwhile");
       } catch(e){ miss.push("the distros for " + holding.map(k => k.po).join(", ") + " aren't waiting for their POs (" + errMsg(e) + ")"); }
     }
-    if (buy){
-      try { await updateIndex(putEntry(buy)); }
-      catch(e){ miss.push("the buys list wasn't brought up to date (" + errMsg(e) + "): reload the page"); }
-      // distros that came before the POs saved now go onto them
-      const fresh = saved.map(p => p.po).filter(po => buy.pos.some(p => p.po === po) && !lostPo.some(p => p.po === po));
-      for (const w of waitingFor(job.key, fresh)){
-        try { const r = await attachWaiting(w, id); (r.did ? info : miss).push(r.why); }
-        catch(e){ miss.push("the distro waiting for PO " + w.po + " wasn't put on it (" + errMsg(e) + ")"); }
-      }
+    // a distro now waiting in this buy takes over the same PO's on the waiting list when that one is older, or the same
+    // distro saying no more; any other stays there, and goes onto the PO (or not) by the version rules when it comes
+    if (buy && buy.ahead.length) for (const w of waitingFor(job.key, buy.ahead.map(a => a.po))){
+      const a = buy.ahead.find(x => x.po === w.po);
+      const wv = w.distro.version || 0, av = a.distro.version || 0;
+      if (wv < av || (wv === av && R.sameDistro(w.distro, a.distro) && !R.richer(w.distro, a.distro))) await unwait(w).catch(e => console.error(e));
     }
-    setSave((buy ? "Saved" : "Kept") + (miss.length ? ", but " + miss.join("; ") : "") + (info.length ? ". " + up1(info.join("; ")) : "") + (miss.length || info.length ? "." : ""), miss.length > 0);
-    if (!buy){ if (job.kind === "new"){ renderJob(); renderWaiting(); } else { S.adding = false; renderBuy(); } }
-    else if (job.kind === "new") location.hash = "#/buy/" + id;
-    else { S.adding = false; renderBuy(); loadMaster(); }   // new styles may need the case-pack copy brought up to date
+    S.job = null;
+    for (const [b] of saved){
+      try { await updateIndex(putEntry(b)); }
+      catch(e){ miss.push("the buys list wasn't brought up to date (" + errMsg(e) + "): reload the page"); break; }
+    }
+    // distros on the waiting list that came before the POs saved now go onto them
+    for (const [, bid, fresh] of saved) for (const w of waitingFor(job.key, fresh)){
+      try { const r = await attachWaiting(w, bid); (r.did ? info : miss).push(r.why); }
+      catch(e){ miss.push("the distro waiting for PO " + w.po + " wasn't put on it (" + errMsg(e) + ")"); }
+    }
+    setSave((saved.length ? "Saved" : "Kept") + (miss.length ? ", but " + miss.join("; ") : "") + (info.length ? ". " + up1(info.join("; ")) : "") + (miss.length || info.length ? "." : ""), miss.length > 0);
+    if (job.kind === "new"){
+      if (buy) location.hash = "#/buy/" + id;
+      else if (saved.length === 1) location.hash = "#/buy/" + saved[0][1];
+      else { renderJob(); renderWaiting(); renderBuys(); }
+    } else { S.adding = false; renderBuy(); loadMaster(); }   // new styles may need the case-pack copy brought up to date
   } catch(e){
     if (e === CANCELLED){
-      // a new buy's files go; on an existing buy only the files this save uploaded (none is in the buy yet); and the
-      // files of distros that were to wait (none is on the waiting list yet)
-      try {
-        if (job.kind === "new"){
-          if (job.newId) await delItem(PATHS.dir(job.newId));
-          for (const path of job.uploaded || []) if (path.indexOf(CFG.root + "/Waiting/") === 0) await delItem(path);
-        }
-        else if (!job.buyId){ for (const path of job.uploaded || []) await delItem(path); }
-        else if ((job.uploaded || []).length){
-          const got = await readJson(PATHS.buy(job.buyId));
-          const refd = new Set(got ? got.data.pos.flatMap(p => [pdfPath(job.buyId, p)].concat(p.distro ? [distroPath(job.buyId, p)] : [])) : []);
-          for (const path of job.uploaded) if (!refd.has(path)) await delItem(path);
-        }
-      } catch(e2){ console.error(e2); }
+      try { await dropUploads(job); } catch(e2){ console.error(e2); }
       if (S.job === job) endJob();
       return;
     }
@@ -916,10 +1002,13 @@ function renderJob(){
     box.innerHTML = '<div class="strip busy"><div class="spin"></div><span>' + what + '…</span><div class="spacer"></div><button class="btn sm" data-act="cancelJob">Cancel</button></div>';
     return;
   }
-  const chk = job.chk || { accepted:[], refused:[], notes:[], distros:[], held:[] };
-  const acc = chk.accepted, dis = chk.distros, held = chk.held || [];
-  // distros already waiting for POs being saved now: they go onto them once the POs are in
-  const waits = waitingFor(job.key, acc.map(p => p.po));
+  const chk = job.chk || { accepted:[], refused:[], notes:[], distros:[], held:[], routed:[], routedDistros:[] };
+  const acc = chk.accepted, dis = chk.distros, held = chk.held || [], routed = chk.routed || [], rdis = chk.routedDistros || [];
+  const intoBuy = job.holdMode === "buy", elsewhere = routed.length + rdis.length;
+  // distros already waiting for POs being saved now (on the waiting list, or in this buy): they go onto them once the
+  // POs are in
+  const waits = waitingFor(job.key, acc.map(p => p.po)).concat(job.kind === "add" && S.buy ? (S.buy.ahead || []).filter(a => acc.some(p => p.po === a.po))
+    .filter(a => !dis.some(x => x.po === a.po)).map(a => ({ po:a.po, distro:a.distro, added:a.distro.added })) : []);
   // the buy as it would be: its POs, the new ones, and each distro on its PO (the newer of a dropped and a waiting one)
   const pos = (job.kind === "add" ? S.buy.pos.filter(p => !acc.some(a => a.po === p.po)) : []).concat(acc).map(p => {
     const d = dis.find(x => x.po === p.po), w = waits.find(x => x.po === p.po);
@@ -932,10 +1021,10 @@ function renderJob(){
   const plural = (n, w) => n + " " + w + (n === 1 ? "" : "s");
   let h = "";
   if (job.failed) h += '<div class="strip err">' + esc(job.failed) + "</div>";
-  if (job.kind === "new" && acc.length)
+  if (job.kind === "new" && (acc.length || dis.length || (intoBuy && held.length)))
     h += '<div class="row"><label class="fld grow"><span>Buy name</span><input id="jobName" value="' + esc(job.name) + '" maxlength="80"></label></div>';
   const dv = d => d.version ? "v" + d.version : "unnumbered";
-  if (acc.length || dis.length || held.length){
+  if (acc.length || dis.length || held.length || elsewhere){
     const bits = [];
     if (acc.length){
       const rc = R.recap({ customer:job.key, pos:acc });
@@ -945,7 +1034,14 @@ function renderJob(){
     if (waits.length) bits.push("<b>" + plural(waits.length, "waiting distro") + "</b> for " + waits.map(w => esc(w.po) + " (" + dv(w.distro) + ", waiting since " + dayOf(w.added) + ")").join(", ") +
       " go" + (waits.length > 1 ? "" : "es") + " on once " + (waits.length > 1 ? "their POs are" : "its PO is") + " in");
     if (held.length) bits.push("<b>" + plural(held.length, "distro") + "</b> for " + held.map(d => esc(d.po) + " (" + dv(d.distro) + (d.replaces ? ", replacing the waiting " + (d.replaces === "unnumbered" ? "unnumbered one" : "v" + esc(d.replaces)) : "") + ")").join(", ") +
-      " will wait for " + (held.length > 1 ? "their POs" : "its PO") + ": each goes onto its PO by itself when the PO is saved into a buy");
+      (intoBuy ? " go" + (held.length > 1 ? "" : "es") + " into " + (job.kind === "new" ? "this buy" : "“" + esc(S.buy.name) + "”") + " to wait for " + (held.length > 1 ? "their POs" : "its PO") +
+                 ": each PO comes into it by itself when it's dropped, wherever it's dropped"
+               : " will wait for " + (held.length > 1 ? "their POs" : "its PO") + ": each goes onto its PO by itself when the PO is saved into a buy"));
+    const byTo = new Map();
+    for (const x of routed.concat(rdis)) (byTo.get(x.to) || byTo.set(x.to, { name:x.toName, pos:[], d:[] }).get(x.to))[x.distro ? "d" : "pos"].push(x.po);
+    for (const t of byTo.values()) bits.push((t.pos.length ? "<b>" + plural(t.pos.length, "PO") + "</b> (" + t.pos.map(esc).join(", ") + ")" : "") + (t.pos.length && t.d.length ? " and " : "") +
+      (t.d.length ? "<b>the newer distro" + (t.d.length > 1 ? "s" : "") + "</b> for " + t.d.map(esc).join(", ") : "") + (t.pos.length + t.d.length > 1 ? " go" : " goes") + " into “" + esc(t.name) + "”, where " +
+      (t.pos.length + t.d.length > 1 ? "their distros are" : "its distro is") + " waiting");
     h += '<div class="strip ok"><span>Ready' + (acc.length || dis.length ? " to " + (job.kind === "new" ? "save" : "add") : "") + ": " + bits.join(" · ") + "</span></div>";
   } else {
     h += '<div class="strip err"><b>Nothing here can be ' + (job.kind === "new" ? "saved" : "added") + ".</b></div>";
@@ -966,12 +1062,16 @@ function renderJob(){
           '</td><td class="n">' + p.lines.length + '</td><td class="n">' + R.fmt(p.totalUnits) + '</td><td class="n">' + R.money(ext) + "</td>" + (cust.ticketing ? "<td>" + tkCell(p) + "</td>" : "") + "<td>" + esc(p.file) + "</td></tr>";
       }).join("") + "</tbody></table></div>";
   }
-  const what = [acc.length - reps && plural(acc.length - reps, "PO"), reps && plural(reps, "new PO version"), dis.length && plural(dis.length, "distro")].filter(Boolean).join(" and ");
-  const keep = held.length ? "keep " + plural(held.length, "distro") + " waiting for " + (held.length > 1 ? "their POs" : "its PO") : "";
-  const label = job.kind === "new" ? (acc.length ? "Save buy" + (keep ? " and " + keep : "") : up1(keep || "save nothing"))
-                                   : what ? "Add " + what + (keep ? " and " + keep : "") : up1(keep || "add nothing");
-  h += '<div class="row"><button class="btn primary" data-act="saveJob"' + (acc.length || dis.length || held.length ? "" : " disabled") + ">" + esc(label) +
-       '</button><button class="btn" data-act="cancelJob">Cancel</button></div>';
+  const what = [acc.length - reps && plural(acc.length - reps, "PO"), reps && plural(reps, "new PO version"), dis.length && plural(dis.length, "distro"),
+                intoBuy && held.length && plural(held.length, "distro") + " waiting for " + (held.length > 1 ? "their POs" : "its PO")].filter(Boolean).join(" and ");
+  const keep = !intoBuy && held.length ? "keep " + plural(held.length, "distro") + " waiting for " + (held.length > 1 ? "their POs" : "its PO") : "";
+  const label = job.kind === "new" ? (acc.length || dis.length || (intoBuy && held.length) ? "Save buy" : keep ? up1(keep) : elsewhere ? "Save" : "Save nothing")
+                                   : what ? "Add " + what : keep ? up1(keep) : elsewhere ? "Save" : "Add nothing";
+  // only distros dropped for a new buy: they make a buy, or (one on its own) wait on the waiting list; either way can be picked
+  const toggle = job.kind === "new" && held.length && !acc.length && !dis.length
+    ? '<button class="btn" data-act="holdMode" data-mode="' + (intoBuy ? "wait" : "buy") + '">' + (intoBuy ? "Keep " + (held.length > 1 ? "them" : "it") + " on the waiting list instead" : "Make " + (held.length > 1 ? "them" : "it") + " a buy instead") + "</button>" : "";
+  h += '<div class="row"><button class="btn primary" data-act="saveJob"' + (jobCount(job) ? "" : " disabled") + ">" + esc(label) +
+       "</button>" + toggle + '<button class="btn" data-act="cancelJob">Cancel</button></div>';
   box.innerHTML = h;
 }
 
@@ -1066,7 +1166,7 @@ function renderBuys(){
   box.innerHTML = '<div class="tw"><table class="t"><thead><tr><th class="c"><input type="checkbox" data-act="selAll" aria-label="Select all"' + (all ? " checked" : "") + '></th><th>Buy</th><th>Customer</th><th>Created</th><th>By</th><th class="n">POs</th><th class="n">Units</th><th class="n">Cost</th><th>Flags</th></tr></thead><tbody>' +
     list.map(b => '<tr><td class="c"><input type="checkbox" data-act="sel" data-id="' + esc(b.id) + '" aria-label="Select ' + esc(b.name) + '"' + (S.sel.has(b.id) ? " checked" : "") + "></td>" +
       '<td><a class="open" href="#/buy/' + encodeURIComponent(b.id) + '">' + esc(b.name) + "</a></td><td>" + esc((R.customer(b.customer) || { name:b.customer }).name) + "</td><td>" + dayOf(b.created) +
-      "</td><td>" + esc(b.by) + '</td><td class="n">' + (b.pos || []).length + '</td><td class="n">' + R.fmt(b.units) + '</td><td class="n">' + R.money(b.cost) + "</td><td>" +
+      "</td><td>" + esc(b.by) + '</td><td class="n">' + (b.pos || []).length + ((b.ahead || []).length ? ' <span class="muted">+ ' + b.ahead.length + " waiting</span>" : "") + '</td><td class="n">' + R.fmt(b.units) + '</td><td class="n">' + R.money(b.cost) + "</td><td>" +
       (b.flags ? '<span class="badge">' + b.flags + "</span>" : '<span class="badge none">none</span>') + "</td></tr>").join("") + "</tbody></table></div>";
   syncSel();
 }
@@ -1127,6 +1227,7 @@ function renderBuy(){
   const fobShort = [...new Set(b.pos.filter(p => "fob" in p).map(p => p.fob && p.fob.term ? R.fobLabel({ term:p.fob.term }) : R.fobLabel(p.fob) || "not read"))];
   const fobTo = [...new Set(b.pos.filter(p => p.fob && p.fob.to).map(p => R.fobLabel(p.fob).replace(/^[^:]*:\s*/, "")))];
   const vs = [...new Set(b.pos.map(p => p.version || 0))].sort((x, y) => x - y), later = b.pos.filter(p => (p.version || 0) > 1).length;
+  const ag = R.aheadGrid(b), nAhead = ag.cols.length;
   let h = '<a class="back" href="#/">‹ All buys</a>';
   h += '<section class="card"><div class="head"><label class="fld name"><span>Buy</span><input id="buyName" value="' + esc(b.name) + '" maxlength="80"></label>' +
        '<button class="btn" data-act="addOpen"' + (cust.read ? "" : " disabled") + '>Add POs' + (hasD ? " or distros" : "") + '</button><button class="btn" data-act="exportOne">Export</button>' +
@@ -1140,15 +1241,25 @@ function renderBuy(){
        (S.adding ? '<div class="imp"><div class="drop off" id="drop" tabindex="0" role="button" aria-disabled="true"><div class="arrow">↓</div><div><b>Drop ' + esc(cust.name) + ' POs' + (hasD ? " or distros" : "") + ' to add here</b><span class="hint" id="dropHint"></span></div></div>' +
                    '<div class="drops"><button class="btn" id="pickFolder" data-act="pickFolder" disabled>Pick a folder</button><button class="btn" data-act="addClose">Cancel</button></div></div><div class="job" id="job"></div>' : "") +
        "</section>";
-  h += '<div class="kpis">' +
-       kpi(rc.total.pos, "POs", esc(rc.byBanner.map(x => x.pos + " " + x.banner).join(" · "))) +
-       kpi(R.fmt(rc.total.units), "Units", rc.rows.length + " styles") +
-       kpi(R.money(rc.total.ext), "Cost", "at the PO's unit costs") +
+  if (!b.pos.length) h += '<div class="kpis">' + kpi(0, "POs", nAhead ? esc(nAhead + " distro" + (nAhead > 1 ? "s" : "") + " waiting for " + (nAhead > 1 ? "their POs" : "its PO")) : "") +
+       kpi(R.fmt(ag.total), "Units on the distros", ag.rows.length + " styles") +
+       kpi(ag.windows.length, "Ship windows", esc(ag.windows.map(w => w.label).join(" · "))) + "</div>";
+  else h += '<div class="kpis">' +
+       kpi(rc.total.pos, "POs", esc(rc.byBanner.map(x => x.pos + " " + x.banner).concat(nAhead ? [nAhead + " distro" + (nAhead > 1 ? "s" : "") + " waiting for " + (nAhead > 1 ? "their POs" : "its PO")] : []).join(" · "))) +
+       kpi(R.fmt(rc.total.units), "Units", rc.rows.length + " styles" + (nAhead ? " · " + R.fmt(ag.total) + " more on the waiting distros" : "")) +
        kpi(rc.windows.length, "Ship windows", rc.windows.length ? rc.windows[0].label + (rc.windows.length > 1 ? " to " + rc.windows[rc.windows.length - 1].label : "") : "") +
        (hasD ? kpi(withD + " of " + b.pos.length, "Distros in", withD === b.pos.length ? "every PO has one" : (b.pos.length - withD) + " still to come", withD < b.pos.length ? "warn" : "")
              : kpi(!vs.length ? "—" : vs.length === 1 ? (vs[0] ? "v" + vs[0] : "—") : "v" + vs[0] + "–v" + vs[vs.length - 1], "PO version", later ? later + " revised by " + esc(cust.name) : "as first sent")) +
        kpi(esc(fobShort.join(", ") || "—"), "FOB point", noFob.length ? noFob.length + " not read yet" : fobOff ? "not " + esc(cust.fobRule) + ": flagged"
              : fobTo.length ? esc(fobTo.join(" · ")) : cust.fobRule === "LA" ? "LA" : "", fobOff) + "</div>";
+  if (nAhead) h += aheadCard(b, ag);
+  if (!b.pos.length){
+    if (!nAhead) h += '<section class="card"><div class="empty">No POs in this buy. Add some with Add POs.</div></section>';
+    $("#view").innerHTML = h;
+    restoreEdits(keep);
+    renderJob(); syncDrop(); syncPick(); paintTask();
+    return;
+  }
   h += '<div class="pair"><section class="card"><div class="card-hd"><h2>By ship window</h2></div><div class="tw">' +
        miniTable("Ship window", rc.byWindow, "label") + '</div></section><section class="card"><div class="card-hd"><h2>By ' + esc(L.banner === "DC" ? "DC" : "banner") + '</h2></div><div class="tw">' +
        miniTable(L.banner, rc.byBanner, "banner") + "</div></section></div>";
@@ -1162,6 +1273,41 @@ function renderBuy(){
   $("#view").innerHTML = h;
   restoreEdits(keep);
   renderJob(); syncDrop(); syncPick(); paintTask();
+}
+/* The distros in this buy whose POs aren't in yet: each style's units for each PO, by ship window, its DCs on hover */
+function aheadCard(b, ag){
+  const canRm = a => isAdmin() || a.distro.addedBy === me(), toneOf = {}, starts = new Set(ag.windows.map(w => w.cols[0].po));
+  for (const w of ag.windows) for (const a of w.cols) toneOf[a.po] = w.tone;
+  const cls = a => "t" + toneOf[a.po] + (starts.has(a.po) ? " wst" : "");
+  const link = a => S.driveWeb ? S.driveWeb + "/" + encPath(distroPath(b.id, a)) : "";
+  let h = '<section class="card"><div class="card-hd"><h2>Distros waiting for their PO · ' + ag.cols.length + '</h2><div class="spacer"></div><span class="hint">Each PO comes into this buy by itself when it\'s dropped, wherever it\'s dropped</span></div>' +
+    '<div class="tbl-scroll"><table class="g ah"><thead><tr class="h0"><th rowspan="2" class="fz c-style lab">Style</th><th rowspan="2" class="fz c-desc lab">Description</th><th rowspan="2" class="fz c-pack lab n">Pack</th>' +
+    ag.windows.map(w => '<th class="win t' + w.tone + ' wst" colspan="' + w.cols.length + '">' + esc(w.label) + "</th>").join("") + '<th rowspan="2" class="lab n">Total units</th></tr><tr class="h1">' +
+    ag.cols.map(a => '<th class="' + cls(a) + '"><span data-tip="' + esc((a.distro.banner ? a.distro.banner + " · " : "") + "distro " + (a.distro.version ? "v" + a.distro.version : "unnumbered") + " · PO not in yet") + '">' +
+      (link(a) ? '<a href="' + esc(link(a)) + '" target="_blank" rel="noopener">' + esc(a.po) + "</a>" : esc(a.po)) + "</span>" +
+      (canRm(a) ? '<button class="icon" data-act="unahead" data-po="' + esc(a.po) + '" title="Remove" aria-label="Remove the distro for PO ' + esc(a.po) + '">✕</button>' : "") + "</th>").join("") + "</tr></thead><tbody>";
+  for (const r of ag.rows){
+    h += '<tr><td class="fz c-style">' + esc(r.style) + '</td><td class="fz c-desc" title="' + esc(r.desc) + '">' + esc(r.desc) + '</td><td class="fz c-pack n">' + esc(r.packs.join(" / ")) + "</td>" +
+      ag.cols.map(a => r.cells[a.po] == null ? '<td class="n blank ' + cls(a) + '"></td>' : '<td class="n ' + cls(a) + '" data-tip="' + esc(ag.dcTip(a, r)) + '">' + R.fmt(r.cells[a.po]) + "</td>").join("") +
+      '<td class="n tot">' + R.fmt(r.total) + "</td></tr>";
+  }
+  return h + '</tbody><tfoot><tr><td class="fz c-style">Total</td><td class="fz c-desc"></td><td class="fz c-pack"></td>' + ag.cols.map(a => '<td class="n ' + cls(a) + '">' + R.fmt(ag.totals[a.po]) + "</td>").join("") +
+    '<td class="n">' + R.fmt(ag.total) + "</td></tr></tfoot></table></div></section>";
+}
+/* A distro waiting in this buy for its PO, taken out: its file goes to the recycle bin */
+async function removeAhead(po){
+  const b = S.buy, a = b && (b.ahead || []).find(x => x.po === po);
+  if (!a || !(isAdmin() || a.distro.addedBy === me())) return;
+  if (!await confirmBox("Remove the distro for PO " + po + "?", "It leaves “" + b.name + "”, its file goes to the SharePoint recycle bin, and PO " + po + " won't come into this buy by itself when it's dropped.", "Remove distro")) return;
+  setSave("Removing…");
+  try {
+    let gone = null;
+    const data = await mutateBuy(b.id, d => { gone = (d.ahead || []).find(x => x.po === po) || null; d.ahead = (d.ahead || []).filter(x => x.po !== po); });
+    if (gone) await delItem(distroPath(b.id, gone));
+    await updateIndex(putEntry(data));
+    setSave("Removed the distro for PO " + po);
+    renderBuy();
+  } catch(e){ setSave("Not removed: " + errMsg(e), true); }
 }
 const whenText = d => d.toLocaleString([], { month:"numeric", day:"numeric", year:"numeric", hour:"numeric", minute:"2-digit" });
 function masterStatus(){
@@ -1771,6 +1917,8 @@ function wire(){
       else if (a === "rmPo") removePo(t.dataset.po);
       else if (a === "attachWait") attachWaitingClick(t.dataset.cust, t.dataset.po, t.dataset.buy);
       else if (a === "unwait") unwaitClick(t.dataset.cust, t.dataset.po);
+      else if (a === "unahead") removeAhead(t.dataset.po);
+      else if (a === "holdMode"){ const j = S.job; if (j && j.phase === "check" && j.ctx){ j.holdMode = t.dataset.mode; j.holdUser = true; runCheck(j); renderJob(); } }
       else if (a === "pickFolder"){ if (dropTarget() && !S.job){ const f = $("#folderPick"); f.value = ""; f.click(); } }
       else if (a === "readFob") readFobFromPdfs();
       else if (a === "masterRetry") loadMaster(true);
@@ -1804,7 +1952,7 @@ async function start(){
   if (typeof msal === "undefined"){ gateMsg('<span style="color:var(--bad)">The Microsoft sign-in library didn\'t load (alcdn.msauth.net blocked?).</span>'); return; }
   if (typeof pdfjsLib === "undefined"){ gateMsg('<span style="color:var(--bad)">The PDF reader didn\'t load (cdnjs.cloudflare.com blocked?).</span>'); return; }
   if (!R){ gateMsg('<span style="color:var(--bad)">recap.js didn\'t load.</span>'); return; }
-  if (!R.TONES || !R.cellText || !R.readMarmaxxDistro || !R.compactMaster || !R.readBurlington || !R.posOf || !R.COPY_V || !R.ticketText || !R.sameDistro || !window.Mail){ gateMsg('<span style="color:var(--bad)">This browser kept an older copy of the page\'s files. Reload it with Ctrl+F5.</span>'); return; }
+  if (!R.TONES || !R.cellText || !R.readMarmaxxDistro || !R.compactMaster || !R.readBurlington || !R.posOf || !R.COPY_V || !R.ticketText || !R.sameDistro || !R.aheadGrid || !window.Mail){ gateMsg('<span style="color:var(--bad)">This browser kept an older copy of the page\'s files. Reload it with Ctrl+F5.</span>'); return; }
   pdfjsLib.GlobalWorkerOptions.workerSrc = CFG.pdfWorker;
   msalApp = new msal.PublicClientApplication({
     auth:{ clientId:CFG.clientId, authority:"https://login.microsoftonline.com/" + CFG.tenantId, redirectUri },

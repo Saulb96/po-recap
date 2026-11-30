@@ -357,3 +357,36 @@ test('the Distro sheet: each PO by DC, what doesn\'t match red and saying why, t
   assert.deepEqual(['B', 'E', 'F', 'G'].map(c => v(c + (head + 3))), ['Total', 1920, 1392, 288]);
   assert.equal(Recap.distroSheet({ id: 'b', name: 'B', customer: 'marmaxx', notes: {}, pos: [b2] }, null), null);
 });
+
+test('a PO whose distro waits in another buy goes into that buy, with a newer distro for it; an older or the same distro is said', () => {
+  const ahead = [{ po: '900150', v: 1, id: 'b2', name: 'Marmaxx buy 11/30' }];
+  let c = Recap.checkBatch([p({ po: '900150' }, 'po.pdf'), p({}, 'po2.pdf')], [], [], {}, [], ahead);
+  assert.deepEqual(c.accepted.map(x => x.po), ['900101']);
+  assert.deepEqual(c.routed.map(x => [x.po, x.to, x.toName, x.file]), [['900150', 'b2', 'Marmaxx buy 11/30', 'po.pdf']]);
+  c = Recap.checkBatch([p({ po: '900150' }, 'po.pdf'), d({ po: '900150', version: 2 }, 'd2.pdf')], [], [], {}, [], ahead);
+  assert.deepEqual(c.routedDistros.map(x => [x.po, x.distro.version, x.to]), [['900150', 2, 'b2']], 'a newer distro goes with it');
+  c = Recap.checkBatch([d({ po: '900150', version: 1 }, 'd1.pdf')], [], [], {}, [], ahead);
+  assert.deepEqual([c.routedDistros, c.held, c.notes], [[], [], ['The distro for PO 900150 is already waiting for it in “Marmaxx buy 11/30”.']]);
+  c = Recap.checkBatch([d({ po: '900150', version: 0 }, 'd0.pdf')], [], [], {}, [], ahead);
+  assert.equal(c.refused[0].why, "Version 1 of PO 900150's distro is waiting for it in “Marmaxx buy 11/30”; this is unnumbered.");
+  // a PO in another buy's POs is still refused, waiting distro or not
+  c = Recap.checkBatch([p({ po: '900150' }, 'po.pdf')], [], [{ name: 'Other', pos: ['900150'] }], {}, [], ahead);
+  assert.equal(c.refused[0].why, 'PO 900150 is already in “Other”.');
+});
+
+test('a buy of distros before their POs: each style\'s units per PO by ship window, its DCs on hover; the Distro sheet shows them', () => {
+  const a1 = d({ po: '900150', version: 1 }).distro, a2 = d({ po: '900151', version: 1, start: '11/1/2026', cancel: '11/8/2026' }).distro;
+  const buy = { id: 'b', name: 'Marmaxx buy 11/30', customer: 'marmaxx', pos: [], notes: {}, ahead: [{ po: '900151', distro: a2 }, { po: '900150', distro: a1 }] };
+  const g = Recap.aheadGrid(buy);
+  assert.deepEqual(g.windows.map(w => [w.label, w.cols.map(a => a.po)]), [['10/8–10/15', ['900150']], ['11/1–11/8', ['900151']]]);
+  assert.deepEqual(g.rows.map(r => [r.style, r.cells['900150'], r.cells['900151'], r.total]), [['ZZ10001', 1440, 1440, 2880], ['ZZ10002', 480, 480, 960]]);
+  assert.equal(g.total, 3840);
+  assert.equal(g.dcTip(g.cols[0], g.rows[0]), 'AZR 881: 288 · ELP 884: 288 · BRI 886: 288 · ATL 887: 288 · WOB 888: 288');
+  const ws = Recap.distroSheet(buy);
+  const cells = Object.keys(ws).filter(k => k[0] !== '!').map(k => String(ws[k].v));
+  assert.ok(cells.includes('Waiting for their PO') && cells.includes('900150, 900151'));
+  assert.ok(cells.some(v => /^PO 900150 · not in yet · Marshalls · ship 10\/8–10\/15 · distro v1/.test(v)));
+  assert.ok(cells.includes('not in yet'));
+  const sheet = Recap.worksheet(buy, null, null, {});
+  assert.ok(Object.keys(sheet).some(k => k[0] !== '!' && sheet[k].v === 'Distros waiting for their PO'));
+});
