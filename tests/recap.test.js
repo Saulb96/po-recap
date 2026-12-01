@@ -327,3 +327,27 @@ test('sheet names: Excel-safe, 31 characters, never twice in one file', () => {
 test('the default name is the customer and the day the POs are dropped in', () => {
   assert.equal(Recap.defaultName('Marmaxx', new Date(2026, 9, 27)), 'Marmaxx buy 10/27');
 });
+
+test('a printed copy: the logo turned with the page still tells the banner; the cancel heading in two pieces still finds its date', () => {
+  const pages = marmaxxPO(po({ banner: 'TJ Maxx', po: '900102' }));
+  pages[0].images = [{ w: 52, h: 214 }];
+  const c = pages[0].items.find(i => /^CANCELLED IF NOT RECEIVED/.test(i.s));
+  pages[0].items.push({ s: c.s.replace(/^CANCELLED IF NOT\s*/, ''), x: c.x + 70, y: c.y, w: 60 });
+  c.s = 'CANCELLED IF NOT'; c.w = 62;
+  const r = Recap.read('marmaxx', pages);
+  assert.equal(r.error, undefined);
+  assert.deepEqual([r.po.banner, r.po.cancel], ['TJ Maxx', '2026-10-15']);
+  const m = marmaxxPO(po());
+  m[0].images = [{ w: 38, h: 180 }];
+  assert.equal(Recap.read('marmaxx', m).po.banner, 'Marshalls', 'a pixel out, the other way round');
+  m[0].images = [{ w: 60, h: 180 }];
+  assert.match(Recap.read('marmaxx', m).error, /logo on page 1/);
+});
+
+test('a PO read from a picture is flagged until someone marks it checked', () => {
+  const p = Object.assign(read().po, { ocr: true });
+  const f = Recap.flags('marmaxx', [p]).filter(x => x.kind === 'ocr');
+  assert.equal(f.length, 1);
+  assert.match(f[0].text, /^PO 900101 was read from a picture of the PO .* check the costs, styles, descriptions and dates against the PDF, then mark it Checked\.$/);
+  assert.deepEqual(Recap.flags('marmaxx', [Object.assign({}, p, { ocrChecked: { by: 'x', at: 'y' } })]).filter(x => x.kind === 'ocr'), []);
+});

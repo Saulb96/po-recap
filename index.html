@@ -156,6 +156,8 @@ table.g{border-collapse:separate;border-spacing:0;font-size:12.5px;font-variant-
 .g.ah .c-pack{left:358px}
 .g.ah thead tr.h1 a{font-weight:700;text-decoration:none;color:var(--ink)}
 .g.ah thead tr.h1 .icon{margin-left:4px}
+.g.ah thead tr.h1 th label{display:inline-flex;align-items:center;gap:5px;cursor:pointer}
+.g.ah thead tr.h1 input[type=checkbox]{width:13px;height:13px}
 .g thead tr.h2 th label{display:inline-flex;align-items:center;gap:5px;cursor:pointer}
 .g thead tr.h2 input[type=checkbox]{width:13px;height:13px}
 .g .dd{display:inline-block;width:7px;height:7px;border-radius:50%;margin-left:4px;vertical-align:1px;background:#c6ced9}
@@ -237,8 +239,9 @@ details.dist .tw{padding:0 16px 12px}
 <script src="https://alcdn.msauth.net/browser/2.38.0/js/msal-browser.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/xlsx-js-style@1.2.0/dist/xlsx.bundle.js"></script>
-<script src="recap.js?v=20261130a"></script>
-<script src="mail.js?v=20261130a"></script>
+<script src="recap.js?v=20261201a"></script>
+<script src="ocr.js?v=20261201a"></script>
+<script src="mail.js?v=20261201a"></script>
 <script>
 "use strict";
 /* ============================== CONFIG ============================== */
@@ -607,6 +610,13 @@ async function pdfPages(file, job){
       }
       pages.push({ n, items, images });
     }
+    // no text in it: a picture of the document (a printed or scanned copy). Its letters are read off the pages.
+    if (pages.length && pages.reduce((t, p) => t + p.items.length, 0) <= 3){
+      if (!window.Ocr) throw new Error("it's a picture with no text in it, and the reader for those didn't load: reload the page with Ctrl+F5");
+      const read = await Ocr.read(doc, { check:() => { if (job.cancelled) throw CANCELLED; }, step:(n, of) => { if (job.onOcr) job.onOcr(n, of); } });
+      pages.forEach((p, i) => { p.items = read[i] || []; });
+      pages.ocr = true;
+    }
     return pages;
   } finally { doc.destroy(); }
 }
@@ -669,6 +679,7 @@ async function openEmail(e, kind){
 async function startJob(kind, key, entries){
   if (S.job || !entries.length) return;
   const job = S.job = { kind, key, files:new Map(), queue:entries.slice(), total:entries.length, phase:"reading", at:0, cancelled:false, results:[], skipped:[], empty:[] };
+  job.onOcr = (n, of) => { job.ocrAt = n ? "page " + n + " of " + of : "getting ready"; if (S.job === job) renderJob(); };
   if (kind === "new") job.name = R.defaultName(R.customer(key).name, new Date());
   // each file kept under a name of its own, for the upload
   const keep = (name, blob) => { let n = name, i = 2; while (job.files.has(n)) n = name.replace(/(\.[a-z0-9]+)?$/i, " (" + i++ + ")$1"); job.files.set(n, blob); return n; };
@@ -677,7 +688,7 @@ async function startJob(kind, key, entries){
     while (job.queue.length){
       if (job.cancelled) throw CANCELLED;
       const e = job.queue.shift(), kind = kindOf(e);
-      job.at++; job.current = e.name; renderJob();
+      job.at++; job.current = e.name; job.ocrAt = null; renderJob();
       if (!kind){ job.skipped.push(e.name); continue; }
       if (kind === "eml" || kind === "msg"){
         try {
@@ -700,7 +711,16 @@ async function startJob(kind, key, entries){
         } catch(err){ job.results.push({ file:name, error:"This spreadsheet couldn't be opened: " + errMsg(err) }); }
         continue;
       }
-      try { job.results.push(Object.assign({ file:name }, R.read(key, await pdfPages(e.blob, job), baseName(e.name)))); }
+      try {
+        const pages = await pdfPages(e.blob, job), r = R.read(key, pages, baseName(e.name));
+        // read from a picture: said on what was read, so its costs and styles get checked against the PDF
+        if (pages.ocr){
+          for (const p of R.posOf(r)) p.ocr = true;
+          if (r.distro) r.distro.ocr = true;
+          if (r.error) r.error = "This PDF is a picture of the document, with no text in it. Its letters were read off the pages, but: " + r.error;
+        }
+        job.results.push(Object.assign({ file:name }, r));
+      }
       catch(err){
         if (err === CANCELLED) throw err;
         job.results.push({ file:name, error:"This PDF couldn't be opened: " + errMsg(err) });
@@ -998,7 +1018,7 @@ function renderJob(){
   if (!job){ box.innerHTML = ""; return; }
   if (job.phase === "reading" || job.phase === "saving"){
     const n = job.phase === "reading" ? job.total : jobCount(job);
-    const what = job.phase === "reading" ? "Reading " + job.at + " of " + n + (job.current ? " · " + esc(job.current) : "") : "Saving " + job.at + " of " + n + " files to SharePoint";
+    const what = job.phase === "reading" ? "Reading " + job.at + " of " + n + (job.current ? " · " + esc(job.current) : "") + (job.ocrAt ? " · a picture with no text in it: reading its letters, " + esc(job.ocrAt) : "") : "Saving " + job.at + " of " + n + " files to SharePoint";
     box.innerHTML = '<div class="strip busy"><div class="spin"></div><span>' + what + '…</span><div class="spacer"></div><button class="btn sm" data-act="cancelJob">Cancel</button></div>';
     return;
   }
@@ -1059,7 +1079,7 @@ function renderJob(){
       acc.map(p => {
         const ext = p.lines.reduce((t, l) => t + Math.round(l.units * l.cost * 100), 0) / 100;
         return "<tr><td>" + esc(p.po) + "</td><td>" + esc(p.banner) + "</td><td>" + esc(cust.ref === false ? vText(p) : p.ref) + "</td><td>" + swatch(tones[p.po]) + R.md(p.startShip) + "–" + R.md(p.cancel) +
-          '</td><td class="n">' + p.lines.length + '</td><td class="n">' + R.fmt(p.totalUnits) + '</td><td class="n">' + R.money(ext) + "</td>" + (cust.ticketing ? "<td>" + tkCell(p) + "</td>" : "") + "<td>" + esc(p.file) + "</td></tr>";
+          '</td><td class="n">' + p.lines.length + '</td><td class="n">' + R.fmt(p.totalUnits) + '</td><td class="n">' + R.money(ext) + "</td>" + (cust.ticketing ? "<td>" + tkCell(p) + "</td>" : "") + "<td>" + esc(p.file) + (p.ocr ? ' <span class="tk-t">· read from a picture</span>' : "") + "</td></tr>";
       }).join("") + "</tbody></table></div>";
   }
   const what = [acc.length - reps && plural(acc.length - reps, "PO"), reps && plural(reps, "new PO version"), dis.length && plural(dis.length, "distro"),
@@ -1215,7 +1235,7 @@ function renderBuy(){
   const keep = captureEdits();
   const b = S.buy, master = masterData(), rc = R.recap(b), fl = R.flags(b.customer, b.pos, master), cust = R.customer(b.customer) || { name:b.customer };
   S.base = new Map([["name", b.name]].concat(rc.rows.map(r => ["notes\u0001" + r.style, (b.notes || {})[r.style] || ""])));
-  for (const po of [...S.pick]) if (!b.pos.some(p => p.po === po)) S.pick.delete(po);
+  for (const po of [...S.pick]) if (!b.pos.some(p => p.po === po) && !(b.ahead || []).some(a => a.po === po)) S.pick.delete(po);
   const sm = rc.summary;
   const ordered = sm.orderFrom === sm.orderTo ? R.mdy(sm.orderFrom) : R.mdy(sm.orderFrom) + " – " + R.mdy(sm.orderTo);
   const withD = b.pos.filter(p => p.distro).length, noFob = b.pos.filter(p => !("fob" in p));
@@ -1263,11 +1283,11 @@ function renderBuy(){
   h += '<div class="pair"><section class="card"><div class="card-hd"><h2>By ship window</h2></div><div class="tw">' +
        miniTable("Ship window", rc.byWindow, "label") + '</div></section><section class="card"><div class="card-hd"><h2>By ' + esc(L.banner === "DC" ? "DC" : "banner") + '</h2></div><div class="tw">' +
        miniTable(L.banner, rc.byBanner, "banner") + "</div></section></div>";
-  const CHIP = { fob:"FOB", distro:"Distro", pack:"Pack", pair:"Pair", cost:"Cost", desc:"Description", twice:"Twice" };
+  const CHIP = { fob:"FOB", distro:"Distro", pack:"Pack", pair:"Pair", cost:"Cost", desc:"Description", twice:"Twice", ocr:"Picture" };
   if (fl.length) h += '<section class="card"><div class="card-hd"><h2>Flags · ' + fl.length + '</h2><div class="spacer"></div><span class="hint">Worked out from the POs every time the buy opens</span></div><ul class="flags">' +
                       fl.map(f => '<li><span class="chip">' + (CHIP[f.kind] || f.kind) + "</span><span>" + esc(f.text) + "</span></li>").join("") + "</ul></section>";
   h += '<section class="card"><div class="card-hd"><h2>Recap</h2><div class="spacer"></div><span class="hint" id="masterSt">' + masterStatus() + '</span><span class="hint">· Tick POs to move them · Notes save as you type</span></div>' +
-       '<div id="pickbar"></div><div class="tbl-scroll">' + recapTable(b, rc, fl, master) + "</div></section>";
+       '<div class="pickslot"></div><div class="tbl-scroll">' + recapTable(b, rc, fl, master) + "</div></section>";
   if (hasD) h += distroCard(b, rc, master);
   h += '<section class="card"><div class="card-hd"><h2>POs · ' + b.pos.length + '</h2></div><div class="tw">' + poTable(b, rc) + "</div></section>";
   $("#view").innerHTML = h;
@@ -1280,11 +1300,11 @@ function aheadCard(b, ag){
   for (const w of ag.windows) for (const a of w.cols) toneOf[a.po] = w.tone;
   const cls = a => "t" + toneOf[a.po] + (starts.has(a.po) ? " wst" : "");
   const link = a => S.driveWeb ? S.driveWeb + "/" + encPath(distroPath(b.id, a)) : "";
-  let h = '<section class="card"><div class="card-hd"><h2>Distros waiting for their PO · ' + ag.cols.length + '</h2><div class="spacer"></div><span class="hint">Each PO comes into this buy by itself when it\'s dropped, wherever it\'s dropped</span></div>' +
+  let h = '<section class="card"><div class="card-hd"><h2>Distros waiting for their PO · ' + ag.cols.length + '</h2><div class="spacer"></div><span class="hint">Each PO comes into this buy by itself when it\'s dropped, wherever it\'s dropped · Tick distros to move them to another buy</span></div><div class="pickslot"></div>' +
     '<div class="tbl-scroll"><table class="g ah"><thead><tr class="h0"><th rowspan="2" class="fz c-style lab">Style</th><th rowspan="2" class="fz c-desc lab">Description</th><th rowspan="2" class="fz c-pack lab n">Pack</th>' +
     ag.windows.map(w => '<th class="win t' + w.tone + ' wst" colspan="' + w.cols.length + '">' + esc(w.label) + "</th>").join("") + '<th rowspan="2" class="lab n">Total units</th></tr><tr class="h1">' +
-    ag.cols.map(a => '<th class="' + cls(a) + '"><span data-tip="' + esc((a.distro.banner ? a.distro.banner + " · " : "") + "distro " + (a.distro.version ? "v" + a.distro.version : "unnumbered") + " · PO not in yet") + '">' +
-      (link(a) ? '<a href="' + esc(link(a)) + '" target="_blank" rel="noopener">' + esc(a.po) + "</a>" : esc(a.po)) + "</span>" +
+    ag.cols.map(a => '<th class="' + cls(a) + '"><label><input type="checkbox" data-act="pick" data-po="' + esc(a.po) + '" aria-label="Tick the distro for PO ' + esc(a.po) + ' to move it"' + (S.pick.has(a.po) ? " checked" : "") + '><span data-tip="' + esc((a.distro.banner ? a.distro.banner + " · " : "") + "distro " + (a.distro.version ? "v" + a.distro.version : "unnumbered") + " · PO not in yet") + '">' +
+      (link(a) ? '<a href="' + esc(link(a)) + '" target="_blank" rel="noopener">' + esc(a.po) + "</a>" : esc(a.po)) + "</span></label>" +
       (canRm(a) ? '<button class="icon" data-act="unahead" data-po="' + esc(a.po) + '" title="Remove" aria-label="Remove the distro for PO ' + esc(a.po) + '">✕</button>' : "") + "</th>").join("") + "</tr></thead><tbody>";
   for (const r of ag.rows){
     h += '<tr><td class="fz c-style">' + esc(r.style) + '</td><td class="fz c-desc" title="' + esc(r.desc) + '">' + esc(r.desc) + '</td><td class="fz c-pack n">' + esc(r.packs.join(" / ")) + "</td>" +
@@ -1436,11 +1456,13 @@ function paintTask(){
     (S.task.noCancel ? "" : '<button class="btn sm" data-act="taskCancel">Cancel</button>') + "</div>" : "";
 }
 function syncPick(){
-  const bar = $("#pickbar");
-  if (!bar) return;
-  const n = S.pick.size;
-  bar.innerHTML = n ? '<div class="pickbar"><b>' + n + " PO" + (n > 1 ? "s" : "") + " ticked</b> · " + [...S.pick].sort().map(esc).join(", ") +
+  const slots = document.querySelectorAll(".pickslot");
+  if (!slots.length) return;
+  const b = S.buy, all = [...S.pick].sort(), nd = b ? all.filter(po => (b.ahead || []).some(a => a.po === po)).length : 0, np = all.length - nd;
+  const what = [np && np + " PO" + (np > 1 ? "s" : ""), nd && nd + " waiting distro" + (nd > 1 ? "s" : "")].filter(Boolean).join(" and ");
+  const bar = all.length ? '<div class="pickbar"><b>' + what + " ticked</b> · " + all.map(esc).join(", ") +
     '<div class="spacer"></div><button class="btn sm primary" data-act="pickMove"' + (S.task ? " disabled" : "") + '>Move to another buy…</button><button class="btn sm" data-act="pickClear">Clear</button></div>' : "";
+  for (const el of slots) el.innerHTML = bar;
   for (const c of document.querySelectorAll('input[data-act="pick"]')) c.checked = S.pick.has(c.dataset.po);
 }
 const kpi = (v, label, sub, mark) => '<div class="card kpi"><span class="lbl">' + label + '</span><div class="v' + (mark === "warn" ? " warn" : mark ? " bad" : "") + '">' + v + '</div><div class="s">' + (sub || "") + "</div></div>";
@@ -1517,7 +1539,9 @@ function poTable(b, rc){
       const dist = !p.distro ? '<span class="muted">not yet</span>' : '<span class="' + (n ? "bad-t" : "ok-t") + '">' + (p.distro.version ? "v" + esc(p.distro.version) : "in") + (n ? " · " + n + " to look at" : " ✓") + "</span>";
       return "<tr><td>" + esc(p.po) + "</td><td>" + esc(p.banner) + "</td><td>" + (cu.ref === false ? ver(p) : esc(p.ref)) + "</td><td>" + R.mdy(p.orderDate) + "</td><td>" + swatch(rc.tones[p.po]) + R.mdy(p.startShip) + "</td><td>" + R.mdy(p.cancel) +
         "</td><td" + (fobBad ? ' class="bad" data-tip="FOB point isn\'t ' + esc(cu.fobRule) + '"' : "") + ">" + fob + "</td>" + (cu.ticketing ? "<td>" + tkCell(p) + "</td>" : "") + (buyer ? "<td>" + esc(p.buyer) + "</td>" : "") + '<td class="n">' + p.lines.length + '</td><td class="n">' + R.fmt(rc.poUnits[p.po]) + '</td><td class="n">' + R.money(rc.poExt[p.po]) + "</td>" + (hasD ? "<td>" + dist + "</td>" : "") + "<td>" +
-        (pdfLink(b, p) ? '<a href="' + esc(pdfLink(b, p)) + '" target="_blank" rel="noopener">' + esc(baseName((p.file && p.file.name) || p.po + ".pdf")) + "</a>" : "") + "</td>" +
+        (pdfLink(b, p) ? '<a href="' + esc(pdfLink(b, p)) + '" target="_blank" rel="noopener">' + esc(baseName((p.file && p.file.name) || p.po + ".pdf")) + "</a>" : "") +
+        (!p.ocr ? "" : p.ocrChecked ? ' <span class="muted" data-tip="' + esc("Read from a picture of the PO. Checked against the PDF by " + p.ocrChecked.by + " on " + dayOf(p.ocrChecked.at)) + '">· read from a picture, checked</span>'
+                 : ' <span class="tk-t">· read from a picture</span> <button class="btn sm" data-act="ocrOk" data-po="' + esc(p.po) + '" title="Its costs, styles and dates are right against the PDF">Checked</button>') + "</td>" +
         (isAdmin() ? '<td><button class="icon" data-act="rmPo" data-po="' + esc(p.po) + '" title="Remove PO ' + esc(p.po) + ' from this buy" aria-label="Remove PO ' + esc(p.po) + '">✕</button></td>' : "") + "</tr>";
     }).join("") +
     "</tbody></table>";
@@ -1602,35 +1626,41 @@ async function readFobFromPdfs(){
 
 /* ============================== MOVE POs TO ANOTHER BUY ============================== */
 async function moveDialog(){
-  const b = S.buy, pos = [...S.pick].filter(po => b.pos.some(p => p.po === po)).sort();
-  if (!pos.length || S.task) return;
-  if (S.job && S.job.phase === "saving"){ setSave("Wait for the save to finish, then move the POs.", true); return; }
-  if (pos.length === b.pos.length){ setSave("Every PO is ticked: leave at least one in this buy (or rename the buy instead).", true); return; }
+  const b = S.buy, ticked = [...S.pick].sort();
+  const pos = ticked.filter(po => b.pos.some(p => p.po === po)), ahead = ticked.filter(po => (b.ahead || []).some(a => a.po === po));
+  if ((!pos.length && !ahead.length) || S.task) return;
+  if (S.job && S.job.phase === "saving"){ setSave("Wait for the save to finish, then move them.", true); return; }
+  if (pos.length === b.pos.length && ahead.length === (b.ahead || []).length){ setSave("Everything is ticked: leave at least one PO or distro in this buy (or rename the buy instead).", true); return; }
   try { await loadIndex(); } catch(e){ setSave("The buys list couldn't be read: " + errMsg(e), true); return; }
   const others = S.index.buys.filter(x => x.id !== b.id && x.customer === b.customer).sort((x, y) => String(y.created).localeCompare(String(x.created)));
   const box = $("#moveBox"), to = $("#mvTo"), nameRow = $("#mvNameRow"), name = $("#mvName");
-  $("#mvTitle").textContent = "Move " + pos.length + " PO" + (pos.length > 1 ? "s" : "") + " out of “" + b.name + "”";
-  $("#mvBody").textContent = pos.join(", ") + ": their PDFs, distros and the notes on their styles go with them.";
-  to.innerHTML = '<option value="">A new buy</option>' + others.map(x => '<option value="' + esc(x.id) + '">' + esc(x.name) + " (" + (x.pos || []).length + " POs)</option>").join("");
+  const what = [pos.length && pos.length + " PO" + (pos.length > 1 ? "s" : ""), ahead.length && ahead.length + " waiting distro" + (ahead.length > 1 ? "s" : "")].filter(Boolean).join(" and ");
+  $("#mvTitle").textContent = "Move " + what + " out of “" + b.name + "”";
+  $("#mvBody").textContent = [pos.length && pos.join(", ") + ": their PDFs, distros and the notes on their styles go with them.",
+    ahead.length && "The distro" + (ahead.length > 1 ? "s" : "") + " waiting for " + ahead.join(", ") + " go" + (ahead.length > 1 ? "" : "es") + " with " + (ahead.length > 1 ? "their files" : "its file") +
+      ": each PO will come into the buy its distro is in."].filter(Boolean).join(" ");
+  to.innerHTML = '<option value="">A new buy</option>' + others.map(x => '<option value="' + esc(x.id) + '">' + esc(x.name) + " (" + (x.pos || []).length + " PO" + ((x.pos || []).length === 1 ? "" : "s") +
+    ((x.ahead || []).length ? ", " + x.ahead.length + " waiting distro" + (x.ahead.length > 1 ? "s" : "") : "") + ")</option>").join("");
   name.value = b.name + " (split)";
   const sync = () => { nameRow.style.display = to.value ? "none" : ""; };
   to.onchange = sync; sync();
   box.hidden = false; to.focus();
   const done = go => {
     box.hidden = true; $("#mvOk").onclick = $("#mvCancel").onclick = null; removeEventListener("keydown", key, true);
-    if (go) movePos(pos, to.value || null, name.value.trim() || b.name + " (split)", to.value ? to.selectedOptions[0].textContent : "");
+    if (go) movePos(pos, ahead, to.value || null, name.value.trim() || b.name + " (split)");
   };
   const key = e => { if (e.key === "Escape"){ e.preventDefault(); done(false); } };
   $("#mvOk").onclick = () => done(true);
   $("#mvCancel").onclick = () => done(false);
   addEventListener("keydown", key, true);
 }
-/* The files move first (and move back if anything fails before a buy file changes), then the target buy gets the POs,
-   then this buy lets them go, then the list. The notes on their styles are copied; a style the target already has a
-   different note on keeps both. */
-async function movePos(pos, targetId, newName){
-  const srcId = S.buy.id;
-  const task = S.task = { what:"Moving " + pos.length + " PO" + (pos.length > 1 ? "s" : ""), cancelled:false };
+/* POs, and distros waiting for their POs, out of this buy into another. The files move first (and move back if
+   anything fails before a buy file changes), then the target buy gets them, then this buy lets them go, then the list.
+   The notes on the POs' styles are copied; a style the target already has a different note on keeps both. A waiting
+   distro goes onto its PO if the target has it, else waits there (the newer of two for one PO is kept). */
+async function movePos(pos, ahead, targetId, newName){
+  const srcId = S.buy.id, n = pos.length + ahead.length;
+  const task = S.task = { what:"Moving " + n + " thing" + (n > 1 ? "s" : ""), cancelled:false };
   syncPick(); paintTask();
   // the name and notes are locked while the move runs; anything still being typed is saved first, so the notes that
   // go with the POs are the newest
@@ -1651,13 +1681,19 @@ async function movePos(pos, targetId, newName){
   try {
     const got = await readJson(PATHS.buy(srcId));
     if (!got) throw new Error("this buy isn't there any more: someone deleted it");
-    const src = got.data, moving = src.pos.filter(p => pos.includes(p.po));
-    if (moving.length !== pos.length) throw new Error("someone else changed this buy: " + pos.filter(po => !moving.some(p => p.po === po)).join(", ") + " isn't in it any more. Reload and tick again");
+    const src = got.data, moving = src.pos.filter(p => pos.includes(p.po)), movingA = (src.ahead || []).filter(a => ahead.includes(a.po));
+    const gone = pos.filter(po => !moving.some(p => p.po === po)).concat(ahead.filter(po => !movingA.some(a => a.po === po)));
+    if (gone.length) throw new Error("someone else changed this buy: " + gone.join(", ") + (gone.length > 1 ? " aren't" : " isn't") + " in it as ticked any more. Reload and tick again");
     for (const p of moving){
       if (task.cancelled) throw CANCELLED;
       task.what = "Moving PO " + p.po + "'s files"; paintTask();
       const pf = pdfPath(srcId, p); await move(pf, tid, pf.split("/").pop()); moved.push([pdfPath(tid, p), PATHS.dir(srcId)]);
       if (p.distro){ const f = distroPath(srcId, p); await move(f, tid, f.split("/").pop()); moved.push([distroPath(tid, p), PATHS.dir(srcId)]); }
+    }
+    for (const a of movingA){
+      if (task.cancelled) throw CANCELLED;
+      task.what = "Moving the distro for PO " + a.po; paintTask();
+      const f = distroPath(srcId, a); await move(f, tid, f.split("/").pop()); moved.push([distroPath(tid, a), PATHS.dir(srcId)]);
     }
     if (task.cancelled) throw CANCELLED;
     task.noCancel = true; task.what = "Saving both buys"; paintTask();
@@ -1665,9 +1701,12 @@ async function movePos(pos, targetId, newName){
     const notes = {};
     for (const s of styles) if (src.notes && src.notes[s]) notes[s] = src.notes[s];
     const recs = moving.map(p => Object.assign({}, p, { file:Object.assign({}, p.file, { path:pdfPath(tid, p) }) }));
+    const waits = movingA.map(a => ({ po:a.po, distro:a.distro }));
+    let res = { files:[], lostD:[] };
     if (!targetId){
       const now = new Date().toISOString();
-      target = { v:1, id:tid, name:newName, customer:src.customer, created:now, by:me(), updated:now, updatedBy:me(), pos:recs, notes, splitFrom:{ id:srcId, name:src.name } };
+      target = { v:1, id:tid, name:newName, customer:src.customer, created:now, by:me(), updated:now, updatedBy:me(), pos:recs, ahead:[], notes, splitFrom:{ id:srcId, name:src.name } };
+      res = mergeInto(target, tid, { ahead:waits }, null);
       await writeJson(PATHS.buy(tid), target, null);
     } else {
       target = await mutateBuy(tid, d => {
@@ -1676,32 +1715,39 @@ async function movePos(pos, targetId, newName){
           const i = d.pos.findIndex(x => x.po === r.po);
           if (i < 0) d.pos.push(r); else if ((r.version || 0) > (d.pos[i].version || 0)) d.pos[i] = r;
         }
+        res = mergeInto(d, tid, { ahead:waits }, null);
         d.notes = d.notes || {};
         for (const [s, n] of Object.entries(notes)) d.notes[s] = d.notes[s] && d.notes[s] !== n ? d.notes[s] + " · " + n : n;
       });
     }
     wroteTarget = true;
+    // files the target doesn't point to: a distro it had that a moved one replaced, or a moved one it had no use for
+    const refd = new Set(target.pos.flatMap(p => [pdfPath(tid, p)].concat(p.distro ? [distroPath(tid, p)] : [])).concat((target.ahead || []).map(a => distroPath(tid, a))));
+    for (const path of new Set(res.files.concat(movingA.map(a => distroPath(tid, a))))) if (!refd.has(path)) await delItem(path).catch(e => console.error(e));
     // on the list at once, so it can be found even if this buy can't be updated below
     await updateIndex(putEntry(target));
-    // a PO that changed here while it was being moved (a newer version or distro saved meanwhile) stays: the move is
-    // run again to take the newer one across
+    // a PO or distro that changed here while it was being moved (a newer version saved meanwhile, or the distro's PO
+    // arriving) stays: the move is run again to take it across as it is now
     const sig = p => (p.version || 0) + ":" + (p.distro ? (p.distro.version || 0) : "-");
     const left = await mutateBuy(srcId, d => {
-      const changed = d.pos.filter(p => pos.includes(p.po) && !moving.some(m => m.po === p.po && sig(m) === sig(p)));
-      if (changed.length) throw new Error("PO " + changed.map(p => p.po).join(", ") + " changed in this buy while it was being moved");
+      const changed = d.pos.filter(p => pos.includes(p.po) && !moving.some(m => m.po === p.po && sig(m) === sig(p))).map(p => p.po)
+        .concat(movingA.filter(m => !(d.ahead || []).some(a => a.po === m.po && (a.distro.version || 0) === (m.distro.version || 0))).map(m => m.po));
+      if (changed.length) throw new Error("PO " + changed.join(", ") + " changed in this buy while it was being moved");
       d.pos = d.pos.filter(p => !pos.includes(p.po));
+      d.ahead = (d.ahead || []).filter(a => !ahead.includes(a.po));
       const still = new Set(d.pos.flatMap(p => p.lines.map(l => l.style)));
       for (const s of Object.keys(d.notes || {})) if (!still.has(s)) delete d.notes[s];
     });
     await updateIndex(putEntry(left));
     if (S.task === task) S.task = null;
     S.pick.clear();
-    setSave("Moved " + pos.join(", ") + " to “" + target.name + "”");
+    setSave("Moved " + pos.concat(ahead).join(", ") + " to “" + target.name + "”" +
+      (res.lostD.length ? ". The distro for " + res.lostD.map(x => x.po).join(", ") + " wasn't kept there: that buy has the same one or a newer one." : ""));
   } catch(e){
     if (S.task === task) S.task = null;
     if (!wroteTarget) for (const [path, back] of moved.reverse()) await moveItem(path, back).catch(x => console.error(x));
     setSave(e === CANCELLED ? "Move cancelled: nothing moved." : wroteTarget
-      ? "The POs reached “" + (target && target.name) + "” but couldn't be taken off this buy: " + errMsg(e) + ". Reload, then tick them and move them to “" + (target && target.name) + "” again to finish."
+      ? "They reached “" + (target && target.name) + "” but couldn't be taken off this buy: " + errMsg(e) + ". Reload, then tick them and move them to “" + (target && target.name) + "” again to finish."
       : "Not moved (the files are back): " + errMsg(e), e !== CANCELLED);
   }
   if (S.view === "buy" && S.buy && S.buy.id === srcId){
@@ -1837,6 +1883,17 @@ async function deleteBuy(){
     location.hash = "#/";
   } catch(e){ setSave("Not deleted: " + errMsg(e), true); }
 }
+/* A PO read from a picture, checked against its PDF by someone: its flag goes */
+async function markOcrChecked(po){
+  const b = S.buy;
+  if (!b) return;
+  try {
+    const data = await mutateBuy(b.id, d => { const p = d.pos.find(x => x.po === po); if (p && p.ocr) p.ocrChecked = { by:me(), at:new Date().toISOString() }; });
+    await updateIndex(putEntry(data));
+    setSave("PO " + po + " marked as checked");
+    renderBuy();
+  } catch(e){ setSave("Not saved: " + errMsg(e), true); }
+}
 async function removePo(po){
   const b = S.buy;
   if (!b || !isAdmin()) return;
@@ -1918,6 +1975,7 @@ function wire(){
       else if (a === "attachWait") attachWaitingClick(t.dataset.cust, t.dataset.po, t.dataset.buy);
       else if (a === "unwait") unwaitClick(t.dataset.cust, t.dataset.po);
       else if (a === "unahead") removeAhead(t.dataset.po);
+      else if (a === "ocrOk") markOcrChecked(t.dataset.po);
       else if (a === "holdMode"){ const j = S.job; if (j && j.phase === "check" && j.ctx){ j.holdMode = t.dataset.mode; j.holdUser = true; runCheck(j); renderJob(); } }
       else if (a === "pickFolder"){ if (dropTarget() && !S.job){ const f = $("#folderPick"); f.value = ""; f.click(); } }
       else if (a === "readFob") readFobFromPdfs();
@@ -1952,7 +2010,7 @@ async function start(){
   if (typeof msal === "undefined"){ gateMsg('<span style="color:var(--bad)">The Microsoft sign-in library didn\'t load (alcdn.msauth.net blocked?).</span>'); return; }
   if (typeof pdfjsLib === "undefined"){ gateMsg('<span style="color:var(--bad)">The PDF reader didn\'t load (cdnjs.cloudflare.com blocked?).</span>'); return; }
   if (!R){ gateMsg('<span style="color:var(--bad)">recap.js didn\'t load.</span>'); return; }
-  if (!R.TONES || !R.cellText || !R.readMarmaxxDistro || !R.compactMaster || !R.readBurlington || !R.posOf || !R.COPY_V || !R.ticketText || !R.sameDistro || !R.aheadGrid || !window.Mail){ gateMsg('<span style="color:var(--bad)">This browser kept an older copy of the page\'s files. Reload it with Ctrl+F5.</span>'); return; }
+  if (!R.TONES || !R.cellText || !R.readMarmaxxDistro || !R.compactMaster || !R.readBurlington || !R.posOf || !R.COPY_V || !R.ticketText || !R.sameDistro || !R.aheadGrid || !window.Mail || !window.Ocr){ gateMsg('<span style="color:var(--bad)">This browser kept an older copy of the page\'s files. Reload it with Ctrl+F5.</span>'); return; }
   pdfjsLib.GlobalWorkerOptions.workerSrc = CFG.pdfWorker;
   msalApp = new msal.PublicClientApplication({
     auth:{ clientId:CFG.clientId, authority:"https://login.microsoftonline.com/" + CFG.tenantId, redirectUri },

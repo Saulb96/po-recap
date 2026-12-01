@@ -59,7 +59,10 @@
   // A TJX domestic PO (Marshalls or TJ Maxx): page 1 has the dates, buyer and total units; the line pages (PG/LN) the
   // lines; the pack configuration pages (PAGE/LINE) each line's total units again. Every line and pack page repeats
   // DEPT, DOMESTIC PO NO, REFERENCE NO and VENDOR NO. The banner is the logo on page 1.
-  const LOGOS = { '179x38': 'Marshalls', '214x51': 'TJ Maxx' };
+  const LOGOS = [{ w: 179, h: 38, banner: 'Marshalls' }, { w: 214, h: 51, banner: 'TJ Maxx' }];
+  // a printed copy can turn the page, and the logo with it: its size either way round, give or take two pixels
+  const near = (a, b) => Math.abs(a - b) <= 2;
+  const logoOf = i => (LOGOS.find(l => (near(i.w, l.w) && near(i.h, l.h)) || (near(i.w, l.h) && near(i.h, l.w))) || {}).banner;
   const STYLE = /^[A-Z0-9][A-Z0-9-]*$/i;
 
   function readMarmaxx(pages) {
@@ -126,7 +129,7 @@
     // beside TOTAL PO UNITS
     const items1 = p1.items;
     const label = { order: items1.find(i => i.s === 'ORDER DATE'), start: items1.find(i => /^START SHIP( DATE)?$/.test(i.s)),
-                    cancel: items1.find(i => /^CANCELLED IF NOT RECEIVED/.test(i.s)) };
+                    cancel: items1.find(i => /^CANCELLED IF NOT\b/.test(i.s)) };
     const NAMES = { order: 'order', start: 'start ship', cancel: 'cancel' };
     const got = { order: [], start: [], cancel: [] };
     for (const d of items1.filter(i => iso(i.s))) {
@@ -150,7 +153,7 @@
     if (!totalItem) return fail("The PO's total units couldn't be found on page 1.", po);
     const totalUnits = int(totalItem.s);
 
-    const logo = (p1.images || []).map(i => LOGOS[i.w + 'x' + i.h]).find(Boolean);
+    const logo = (p1.images || []).map(logoOf).find(Boolean);
     if (!logo) return fail("The logo on page 1 isn't Marshalls' or TJ Maxx's, so the banner can't be told.", po);
 
     if (!lines.length) return fail('No PO lines were found.', po);
@@ -931,6 +934,10 @@
       for (const [label, g] of [...off].sort((a, b) => a[0].localeCompare(b[0])))
         out.push({ kind: 'fob', pos: g.map(p => p.po), text: `FOB point is ${label}, not ${c.fobRule}, on ${g.length === pos.length && g.length > 2 ? 'every PO (' + g.length + ')' : g.length > 6 ? g.length + ' POs: ' + g.map(p => p.po).sort(byNo).join(', ') : nos(g)}.` });
     }
+    // read from a picture of the PO (a printed copy): its units are checked against the PO's own totals, nothing else is
+    const pic = pos.filter(p => p.ocr && !p.ocrChecked);
+    if (pic.length) out.push({ kind: 'ocr', pos: pic.map(p => p.po), text: `PO${pic.length > 1 ? 's' : ''} ${nos(pic)} ${pic.length > 1 ? 'were' : 'was'} read from a picture of the PO (a printed copy with no text in it). ` +
+      `The units add up to the PO's total; check the costs, styles, descriptions and dates against the PDF, then mark ${pic.length > 1 ? 'them' : 'it'} Checked.` });
     for (const p of pos.slice().sort((a, b) => byNo(a.po, b.po))) out.push(...distroIssues(p));
     out.push(...packIssues(pos, master, c.packField));
     return out;
