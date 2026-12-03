@@ -1183,10 +1183,10 @@ function renderBuys(){
   for (const id of [...S.sel]) if (!S.index.buys.some(b => b.id === id)) S.sel.delete(id);
   if (!list.length){ box.innerHTML = '<div class="empty">' + (S.index.buys.length ? "No buys for this customer yet." : "No buys yet. Pick a customer and drop in their POs to make the first one.") + "</div>"; syncSel(); return; }
   const all = list.every(b => S.sel.has(b.id));
-  box.innerHTML = '<div class="tw"><table class="t"><thead><tr><th class="c"><input type="checkbox" data-act="selAll" aria-label="Select all"' + (all ? " checked" : "") + '></th><th>Buy</th><th>Customer</th><th>Created</th><th>By</th><th class="n">POs</th><th class="n">Units</th><th class="n">Cost</th><th>Flags</th></tr></thead><tbody>' +
+  box.innerHTML = '<div class="tw"><table class="t"><thead><tr><th class="c"><input type="checkbox" data-act="selAll" aria-label="Select all"' + (all ? " checked" : "") + '></th><th>Buy</th><th>Customer</th><th>Created</th><th>By</th><th class="n">POs</th><th class="n">Units</th><th>Flags</th></tr></thead><tbody>' +
     list.map(b => '<tr><td class="c"><input type="checkbox" data-act="sel" data-id="' + esc(b.id) + '" aria-label="Select ' + esc(b.name) + '"' + (S.sel.has(b.id) ? " checked" : "") + "></td>" +
       '<td><a class="open" href="#/buy/' + encodeURIComponent(b.id) + '">' + esc(b.name) + "</a></td><td>" + esc((R.customer(b.customer) || { name:b.customer }).name) + "</td><td>" + dayOf(b.created) +
-      "</td><td>" + esc(b.by) + '</td><td class="n">' + (b.pos || []).length + ((b.ahead || []).length ? ' <span class="muted">+ ' + b.ahead.length + " waiting</span>" : "") + '</td><td class="n">' + R.fmt(b.units) + '</td><td class="n">' + R.money(b.cost) + "</td><td>" +
+      "</td><td>" + esc(b.by) + '</td><td class="n">' + (b.pos || []).length + ((b.ahead || []).length ? ' <span class="muted">+ ' + b.ahead.length + " waiting</span>" : "") + '</td><td class="n">' + R.fmt(b.units) + "</td><td>" +
       (b.flags ? '<span class="badge">' + b.flags + "</span>" : '<span class="badge none">none</span>') + "</td></tr>").join("") + "</tbody></table></div>";
   syncSel();
 }
